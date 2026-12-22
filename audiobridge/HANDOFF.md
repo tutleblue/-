@@ -280,6 +280,11 @@ audiobridge/
   그대로 두고 난수 20개의 중앙값으로 판정하며, 가장 나쁜 실행도 로그에 남긴다. 이때 드러난 v2.10부터의 문제: **자동 지연
   값이 바뀌는 순간 스피커끼리 어긋나** 혼잡한 Wi-Fi에서는 20번 중 8번이 p99 2ms를 넘고 최악은 약 20ms다(v2.10도 8번).
 
+**v2.11 검증 상태** (2026-12-22, 커밋 f844da8, Actions run `51077793060`, PR #11 → `claude/gracious-albattani-c6e0b9`):
+시뮬레이션 전부, APK/AAB, Windows EXE 빌드 통과. 배포는 하지 않았다. `sim/windows/smoke.ps1`이 CI의 윈도우 가상 PC에서 실제
+앱을 띄우고 가짜 폰으로 접속해 허용, 거절, 재접속, 사용 중 거절, 재시작 뒤 기억을 확인했다(20개 통과). 확인하지 못한 것: 실기기
+소리 전부, Windows 출력 장치 전환(가상 PC에 소리 장치가 없음), 안드로이드 화면과 절전 동작.
+
 **v2.4 검증 상태:** 로컬 Windows Release 빌드·win-x64 단일 EXE publish 경고/오류 0. GitHub Actions
 run `29264763836` 성공(Android APK/AAB + Windows EXE + 배포 패키지 + 릴리스 게시 전 단계 통과).
 배포 버전 `2.4.13`, 자산 5개(`APK`, `AAB`, 직접 `EXE`, `ZIP`, `latest.json`) 확인. `latest.json`의
