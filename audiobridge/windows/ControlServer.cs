@@ -6,16 +6,32 @@ using System.Text.Json;
 
 namespace AudioBridge.Win;
 
-/// <summary>TCP JSON-lines control server described in PROTOCOL.md.</summary>
+/// <summary>
+/// TCP JSON-lines control server described in PROTOCOL.md.
+/// 연결한 기기는 사용자가 이 PC에서 허용한 뒤에만 소리를 주고받을 수 있고(§2.1), 이미 연결된 기기가 있으면
+/// 다른 기기가 그 연결을 빼앗지 못한다. 같은 기기의 재접속만 자리를 넘겨받는다.
+/// </summary>
 public sealed class ControlServer
 {
+    /// <summary>화면에서 허용 여부를 묻는다. 인자: 기기 이름, 주소, 묻는 중에 연결이 끊기면 취소되는 토큰</summary>
+    public delegate Task<bool> AskApproval(string name, string address, CancellationToken cancelled);
+
+    private const int MaxWaiting = 8;
+    private const long DeniedForMs = 60_000;
+    private readonly PairingStore _pairing;
+    private readonly AskApproval _askApproval;
+    private readonly object _gate = new();
+    private readonly Dictionary<IPAddress, long> _deniedUntil = new();
+    private int _waiting;
     private readonly int _ctlPort;
     private readonly int _modeAPort;
     private readonly int _modeBPort;
     private Session? _current;
 
-    public ControlServer(int ctlPort, int modeAPort, int modeBPort)
+    public ControlServer(int ctlPort, int modeAPort, int modeBPort, PairingStore pairing, AskApproval askApproval)
     {
+        _pairing = pairing;
+        _askApproval = askApproval;
         _ctlPort = ctlPort;
         _modeAPort = modeAPort;
         _modeBPort = modeBPort;
@@ -47,14 +63,82 @@ public sealed class ControlServer
             {
                 return;
             }
-            _current?.Close();
-            _current = new Session(client, _modeAPort, _modeBPort);
-            _current.Start();
+            lock (_gate)
+            {
+                if (_waiting >= MaxWaiting)
+                {
+                    client.Close();
+                    continue;
+                }
+                _waiting++;
+            }
+            try
+            {
+                new Session(this, client, _modeAPort, _modeBPort).Start();
+            }
+            catch
+            {
+                lock (_gate) _waiting--;
+                client.Close();
+            }
         }
+    }
+
+    /// <summary>다른 기기가 쓰고 있으면 false. 같은 기기의 옛 연결이면 받을 수 있다.</summary>
+    private bool HasRoomFor(Session session)
+    {
+        lock (_gate)
+            return _current is not { } c || SessionPolicy.MayReplace(c.DeviceId, c.Address.ToString(), session.DeviceId, session.Address.ToString());
+    }
+
+    private bool TryAdopt(Session session)
+    {
+        Session? old;
+        lock (_gate)
+        {
+            if (!HasRoomFor(session)) return false;
+            old = _current;
+            _current = session;
+        }
+        old?.Close();
+        return true;
+    }
+
+    private bool WasDenied(IPAddress address)
+    {
+        lock (_gate) return _deniedUntil.TryGetValue(address, out long until) && Environment.TickCount64 < until;
+    }
+
+    private void RememberDenied(IPAddress address)
+    {
+        lock (_gate) _deniedUntil[address] = Environment.TickCount64 + DeniedForMs;
+    }
+
+    private void OnClosed(Session session)
+    {
+        lock (_gate)
+        {
+            _waiting -= session.TakeWaitingSlot() ? 1 : 0;
+            if (!ReferenceEquals(_current, session)) return;
+            _current = null;
+        }
+        Console.WriteLine("[연결] 휴대폰 연결 종료");
     }
 
     private sealed class Session
     {
+        private readonly ControlServer _server;
+        private readonly string _nonce = PairingStore.NewSecret(16);
+        private readonly CancellationTokenSource _cancelled = new();
+        private string _name = "알 수 없음";
+        private bool _helloSeen;
+        private volatile bool _asking;
+        private bool _waitingSlot = true;
+        /** 사용자가 허용한 기기로 확인됐다 — 그 전에는 소리와 관련된 어떤 요청도 처리하지 않는다 */
+        private volatile bool _accepted;
+        public string? DeviceId { get; private set; }
+        public IPAddress Address => _phone;
+
         private readonly TcpClient _client;
         private readonly int _modeAPort;
         private readonly int _modeBPort;
@@ -64,12 +148,14 @@ public sealed class ControlServer
         private readonly object _sendLock = new();
         private readonly ClockSync _clock = new();
         private volatile bool _closed;
+        private readonly long _openedMs = Environment.TickCount64;
         private long _lastPongMs = Environment.TickCount64;
         private ModeASender? _senderA;
         private ModeBPlayer? _playerB;
 
-        public Session(TcpClient client, int modeAPort, int modeBPort)
+        public Session(ControlServer server, TcpClient client, int modeAPort, int modeBPort)
         {
+            _server = server;
             _client = client;
             _modeAPort = modeAPort;
             _modeBPort = modeBPort;
@@ -86,7 +172,14 @@ public sealed class ControlServer
             new Thread(PingLoop) { IsBackground = true, Name = "ab-ctl-ping" }.Start();
             new Thread(ClockLoop) { IsBackground = true, Name = "ab-ctl-clock" }.Start();
             new Thread(NeedLoop) { IsBackground = true, Name = "ab-ctl-need" }.Start();
-            Console.WriteLine($"[연결] 휴대폰 연결 · {_phone}");
+        }
+
+        /// <summary>대기 자리를 돌려줄 차례면 true (한 번만).</summary>
+        public bool TakeWaitingSlot()
+        {
+            bool had = _waitingSlot;
+            _waitingSlot = false;
+            return had;
         }
 
         private void ReadLoop()
@@ -108,12 +201,85 @@ public sealed class ControlServer
                 // The close path below updates the UI and releases audio resources.
             }
             Close();
-            Console.WriteLine("[연결] 휴대폰 연결 종료");
+        }
+
+        private void HandleHello(JsonElement message)
+        {
+            if (_helloSeen) return;
+            _helloSeen = true;
+            string name = GetString(message, "name") ?? _name;
+            _name = name.Length > 40 ? name[..40] : name;
+            string? id = GetString(message, "deviceId");
+            DeviceId = PairingStore.IsValidId(id) ? id : null;
+            if (!_server.HasRoomFor(this)) Refuse("busy", "이 PC는 다른 기기와 연결돼 있어요");
+            else if (_server._pairing.Knows(DeviceId))
+                Send(new { type = "pair", action = "challenge", pcId = _server._pairing.PcId, nonce = _nonce });
+            else Ask();
+        }
+
+        private void HandlePair(JsonElement message)
+        {
+            if (!_helloSeen || _accepted || _asking || GetString(message, "action") != "proof") return;
+            if (_server._pairing.Verify(DeviceId, _nonce, GetString(message, "proof"))) Accept();
+            else Ask(); // 앱을 다시 깔아 토큰을 잃은 경우 등 — 다시 물어본다
+        }
+
+        private void Ask()
+        {
+            if (_server.WasDenied(_phone))
+            {
+                Refuse("denied", "PC에서 연결을 허용하지 않았어요");
+                return;
+            }
+            _asking = true;
+            Send(new { type = "pair", action = "wait" });
+            Task.Run(async () =>
+            {
+                bool allowed;
+                try { allowed = await _server._askApproval(_name, _phone.ToString(), _cancelled.Token); }
+                catch { allowed = false; }
+                if (_closed) return;
+                if (!allowed)
+                {
+                    _server.RememberDenied(_phone);
+                    Refuse("denied", "PC에서 연결을 허용하지 않았어요");
+                    return;
+                }
+                if (DeviceId != null)
+                    Send(new { type = "pair", action = "grant", pcId = _server._pairing.PcId, token = _server._pairing.Approve(DeviceId, _name) });
+                Accept();
+            });
+        }
+
+        private void Accept()
+        {
+            if (!_server.TryAdopt(this))
+            {
+                Refuse("busy", "이 PC는 다른 기기와 연결돼 있어요");
+                return;
+            }
+            if (_closed) // 허용을 기다리는 사이 끊겼다 — 자리를 돌려준다
+            {
+                _server.OnClosed(this);
+                return;
+            }
+            lock (_server._gate) _server._waiting -= TakeWaitingSlot() ? 1 : 0;
+            _accepted = true;
+            Console.WriteLine($"[연결] 휴대폰 연결 · {_phone}");
+            Send(new { type = "hello", name = Config.Name, version = Protocol.Version, kind = "pc" });
+        }
+
+        private void Refuse(string code, string text)
+        {
+            Send(new { type = "error", code, message = text });
+            Close();
         }
 
         private void Handle(JsonElement message)
         {
-            switch (GetString(message, "type"))
+            string? type = GetString(message, "type");
+            if (!_accepted && type is not ("hello" or "pair" or "ping" or "pong" or "bye")) return;
+            switch (type)
             {
                 case "hello":
                     if (GetInt(message, "version", -1) != Protocol.Version)
@@ -122,8 +288,10 @@ public sealed class ControlServer
                         Close();
                         return;
                     }
-                    Console.WriteLine($"[연결] 기기 이름 · {GetString(message, "name") ?? "알 수 없음"}");
-                    Send(new { type = "hello", name = Config.Name, version = Protocol.Version, kind = "pc" });
+                    HandleHello(message);
+                    break;
+                case "pair":
+                    HandlePair(message);
                     break;
                 case "ping":
                     Send(new { type = "pong" });
@@ -216,9 +384,10 @@ public sealed class ControlServer
 
             _senderA?.Dispose();
             _senderA = null;
+            ModeASender? sender = null;
             try
             {
-                var sender = new ModeASender(_phone, udpPort, tcp, _modeAPort);
+                sender = new ModeASender(_phone, udpPort, tcp, _modeAPort);
                 sender.Start();
                 _senderA = sender;
                 if (tcp) Send(new { type = "modeA", status = "ok", tcpPort = _modeAPort });
@@ -226,6 +395,7 @@ public sealed class ControlServer
             }
             catch (Exception e)
             {
+                sender?.Dispose();
                 Send(new { type = "modeA", status = "error", message = e.Message });
             }
         }
@@ -252,11 +422,12 @@ public sealed class ControlServer
                 GetInt(message, "delayMs", Protocol.DefaultPlayoutDelayMs));
             _playerB?.Dispose();
             _playerB = null;
+            ModeBPlayer? player = null;
             try
             {
                 // Do not wait for the periodic clock thread when playback starts.
                 Send(new { type = "clk", t0 = Clock.Us });
-                var player = new ModeBPlayer(_phone, _modeBPort, tcp, delayMs, () => _clock.OffsetUs);
+                player = new ModeBPlayer(_phone, _modeBPort, tcp, delayMs, () => _clock.OffsetUs);
                 player.Start();
                 _playerB = player;
                 if (tcp) Send(new { type = "modeB", status = "ok", tcpPort = _modeBPort });
@@ -264,6 +435,7 @@ public sealed class ControlServer
             }
             catch (Exception e)
             {
+                player?.Dispose();
                 Send(new { type = "modeB", status = "error", message = e.Message });
             }
         }
@@ -274,6 +446,11 @@ public sealed class ControlServer
             {
                 Thread.Sleep(5_000);
                 if (_closed) return;
+                if (!_accepted && !_asking && Environment.TickCount64 - _openedMs > 10_000)
+                {
+                    Close(); // 인사나 증명 없이 붙어만 있는 접속
+                    return;
+                }
                 Send(new { type = "ping" });
                 if (Environment.TickCount64 - _lastPongMs > 15_000)
                 {
@@ -299,7 +476,7 @@ public sealed class ControlServer
             Thread.Sleep(200);
             while (!_closed)
             {
-                Send(new { type = "clk", t0 = Clock.Us });
+                if (_accepted) Send(new { type = "clk", t0 = Clock.Us });
                 Thread.Sleep(_clock.NextTickDelayMs());
             }
         }
@@ -325,11 +502,13 @@ public sealed class ControlServer
         {
             if (_closed) return;
             _closed = true;
+            try { _cancelled.Cancel(); } catch { }
             _senderA?.Dispose();
             _senderA = null;
             _playerB?.Dispose();
             _playerB = null;
             try { _client.Close(); } catch { }
+            _server.OnClosed(this);
         }
 
         private static string? GetString(JsonElement message, string key) =>

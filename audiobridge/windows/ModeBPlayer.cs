@@ -38,6 +38,13 @@ public sealed class ModeBPlayer : IDisposable
     private BufferedWaveProvider? _provider;
     private WaveFormat? _format;
     private Thread? _playThread;
+    private readonly OutputDeviceWatcher _deviceWatcher = new();
+    /** 출력 장치가 바뀌었거나 멈췄다 — 재생 스레드가 새 기본 장치로 다시 연다 */
+    private volatile bool _reopen;
+    private bool _openFailed;
+    /** 시계 동기를 기다리기 시작한 시각. 최대 1초는 무음으로 기다린다 (Android OffsetGate와 같은 동작) */
+    private const long OffsetHoldUs = 1_000_000;
+    private long? _offsetWaitSinceUs;
     private long _writtenBytes;
     private long _lastPlayedTimestampUs = -1;
     private long? _fallbackOffsetUs;
@@ -192,59 +199,128 @@ public sealed class ModeBPlayer : IDisposable
                 _frames.Clear();
                 _lastPlayedTimestampUs = -1;
                 _fallbackOffsetUs = null;
+                _offsetWaitSinceUs = null;
             }
             if (info.TimestampUs <= _lastPlayedTimestampUs) return;
             _frames.Enqueue(new AudioFrame(info.TimestampUs, data), info.TimestampUs);
-            while (_frames.Count > 400) _frames.Dequeue();
+            while (_frames.Count > 600) _frames.Dequeue();
             Monitor.PulseAll(_queueGate);
         }
     }
 
     private bool EnsureOutput(PacketInfo info)
     {
-        if (_provider != null) return true;
+        if (_format != null) return true;
         lock (_outputGate)
         {
-            if (_provider != null) return true;
-            try
+            if (_format != null) return true;
+            if (!_running) return false;
+            _format = new WaveFormat(info.SampleRate, 16, info.Channels);
+            _reopen = true;
+            _playThread = new Thread(PlayLoop)
             {
-                _format = new WaveFormat(info.SampleRate, 16, info.Channels);
-                _provider = new BufferedWaveProvider(_format)
-                {
-                    BufferDuration = TimeSpan.FromSeconds(2),
-                    DiscardOnBufferOverflow = true,
-                    ReadFully = true,
-                };
-                _output = new WasapiOut(AudioClientShareMode.Shared, true, 30);
-                _output.Init(_provider);
-
-                // Prime the endpoint before Play so the implicit ReadFully silence is
-                // always represented in _writtenBytes and the hardware-head math stays exact.
-                var silence = new byte[Protocol.FrameBytes(info.Channels)];
-                for (int i = 0; i < 8; i++) WriteToDeviceQueue(silence);
-                _output.Play();
-                _playThread = new Thread(PlayLoop)
-                {
-                    IsBackground = true,
-                    Name = "ab-b-play",
-                    Priority = ThreadPriority.Highest,
-                };
-                _playThread.Start();
-                Console.WriteLine($"[재생] 동기 재생 시작 · {info.SampleRate}Hz/{info.Channels}ch");
-                return true;
-            }
-            catch (Exception e)
-            {
-                Console.WriteLine("[오류] PC 스피커 출력을 시작하지 못했습니다: " + e.Message);
-                _running = false;
-                return false;
-            }
+                IsBackground = true,
+                Name = "ab-b-play",
+                Priority = ThreadPriority.Highest,
+            };
+            _playThread.Start();
+            return true;
         }
+    }
+
+    /// <summary>지금의 기본 출력 장치를 연다 (재생 스레드 전용). 처음 열 때와 장치가 바뀌었을 때 같은 길을 쓴다.</summary>
+    private bool OpenOutput(WaveFormat format)
+    {
+        CloseOutput();
+        try
+        {
+            var provider = new BufferedWaveProvider(format)
+            {
+                // 공통 지연 상한(2초)보다 길어야 한다 — 짧으면 넘친 만큼 버려져 싱크 계산이 틀어진다
+                BufferDuration = TimeSpan.FromSeconds(3),
+                DiscardOnBufferOverflow = true,
+                ReadFully = true,
+            };
+            var output = new WasapiOut(AudioClientShareMode.Shared, true, 30);
+            _provider = provider;
+            _output = output;
+            Interlocked.Exchange(ref _writtenBytes, 0);
+            output.PlaybackStopped += OnPlaybackStopped;
+            output.Init(provider);
+
+            // Prime the endpoint before Play so the implicit ReadFully silence is
+            // always represented in _writtenBytes and the hardware-head math stays exact.
+            var silence = new byte[Protocol.FrameBytes(format.Channels)];
+            for (int i = 0; i < 8; i++) WriteToDeviceQueue(silence);
+            output.Play();
+            _openFailed = false;
+            Console.WriteLine($"[재생] 동기 재생 시작 · {format.SampleRate}Hz/{format.Channels}ch");
+            return true;
+        }
+        catch (Exception e)
+        {
+            CloseOutput();
+            if (!_openFailed) Console.WriteLine("[오류] PC 스피커 출력을 열지 못했습니다. 장치가 연결되면 다시 시작합니다: " + e.Message);
+            _openFailed = true;
+            return false;
+        }
+    }
+
+    private void OnPlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (ReferenceEquals(sender, _output)) _reopen = true;
+    }
+
+    private void CloseOutput()
+    {
+        var output = _output;
+        _output = null;
+        if (output == null) return;
+        output.PlaybackStopped -= OnPlaybackStopped;
+        try { output.Dispose(); } catch { }
     }
 
     private void PlayLoop()
     {
         var format = _format!;
+        try
+        {
+            while (_running)
+            {
+                if (_reopen || _deviceWatcher.TakeChanged())
+                {
+                    _reopen = false;
+                    if (!OpenOutput(format))
+                    {
+                        _reopen = true;
+                        Thread.Sleep(500);
+                        continue;
+                    }
+                }
+                try
+                {
+                    PlayUntilReopen(format);
+                }
+                catch (Exception) when (_running)
+                {
+                    // 장치가 빠지면 재생 위치 읽기부터 실패한다
+                    _reopen = true;
+                    Thread.Sleep(100);
+                }
+            }
+        }
+        catch
+        {
+            // Dispose와 겹친 경우
+        }
+        finally
+        {
+            CloseOutput();
+        }
+    }
+
+    private void PlayUntilReopen(WaveFormat format)
+    {
         int bytesPerSampleFrame = 2 * format.Channels;
         int frameBytes = Protocol.FrameBytes(format.Channels);
         int frameSamples = frameBytes / bytesPerSampleFrame;
@@ -254,7 +330,7 @@ public sealed class ModeBPlayer : IDisposable
         var scheduler = new PlayoutScheduler(format.SampleRate, frameSamples);
         int cursor = 0; // 머리 프레임에서 이미 쓰거나 건너뛴 샘플 수
 
-        while (_running)
+        while (_running && !_reopen && !_deviceWatcher.Changed)
         {
             AudioFrame? head;
             lock (_queueGate)
@@ -275,7 +351,13 @@ public sealed class ModeBPlayer : IDisposable
                 continue;
             }
 
-            long offset = _offsetUsProvider() ?? GetFallbackOffset(head.TimestampUs);
+            if (ResolveOffset(head.TimestampUs) is not long offset)
+            {
+                if (PendingDeviceUs(format) < 30_000)
+                    WriteToDeviceQueue(silence, scheduler.Decide(null, 0).Samples * bytesPerSampleFrame);
+                else Thread.Sleep(1);
+                continue;
+            }
             // 머리 프레임에서 다음에 쓸 샘플의 목표 재생 시각 vs 지금 쓰면 실제로 나올 시각
             long targetUs = head.TimestampUs + offset + _delayMs * 1_000L + Config.CalibrationUs +
                 cursor * 1_000_000L / format.SampleRate;
@@ -359,6 +441,15 @@ public sealed class ModeBPlayer : IDisposable
         }
     }
 
+    /// <summary>시계 동기 오프셋. 아직 없으면 최대 1초는 null(무음으로 대기), 그 뒤에는 도착 기준 잠정값.</summary>
+    private long? ResolveOffset(long sourceTimestampUs)
+    {
+        if (_offsetUsProvider() is long synced) return synced;
+        long now = Clock.Us;
+        _offsetWaitSinceUs ??= now;
+        return now - _offsetWaitSinceUs.Value < OffsetHoldUs ? null : GetFallbackOffset(sourceTimestampUs);
+    }
+
     private long GetFallbackOffset(long sourceTimestampUs)
     {
         _fallbackOffsetUs ??= Clock.Us - sourceTimestampUs;
@@ -408,8 +499,9 @@ public sealed class ModeBPlayer : IDisposable
         lock (_queueGate) Monitor.PulseAll(_queueGate);
         _udp?.Dispose();
         try { _tcp?.Stop(); } catch { }
-        try { _output?.Stop(); } catch { }
-        _output?.Dispose();
+        // 출력 장치는 재생 스레드가 닫는다. 새 재생기가 바로 열릴 수 있으니 끝날 때까지 잠깐 기다린다.
+        _playThread?.Join(1_000);
+        _deviceWatcher.Dispose();
         Console.WriteLine("[수신] 재생을 중지했습니다.");
     }
 }

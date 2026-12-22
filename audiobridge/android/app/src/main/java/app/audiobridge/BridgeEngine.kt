@@ -1,10 +1,12 @@
 package app.audiobridge
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.Manifest
 import android.media.projection.MediaProjection
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -13,7 +15,7 @@ import app.audiobridge.audio.CaptureSource
 import app.audiobridge.audio.DelayCoordinator
 import app.audiobridge.audio.ModeAPlayer
 import app.audiobridge.audio.ModeBSender
-import app.audiobridge.audio.SendTarget
+import app.audiobridge.audio.CalibrationBook
 import app.audiobridge.audio.SyncCalibration
 import app.audiobridge.audio.SyncChirp
 import app.audiobridge.audio.SyncMicRecorder
@@ -23,12 +25,23 @@ import app.audiobridge.net.ControlClient
 import app.audiobridge.net.ControlServer
 import app.audiobridge.net.Discovery
 import app.audiobridge.net.DiscoveryResponder
+import app.audiobridge.net.Pairing
 import app.audiobridge.net.Protocol
+import app.audiobridge.net.ReconnectPolicy
+import app.audiobridge.net.Refusal
+import app.audiobridge.net.ResumeMemory
+import app.audiobridge.net.SendTarget
+import app.audiobridge.net.SpeakerRoute
+import app.audiobridge.net.SpeakerRoutes
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetSocketAddress
@@ -54,10 +67,13 @@ object BridgeEngine {
         @Volatile var name: String = ""
         @Volatile var kind: String = "pc"
         @Volatile var peerOutput: String? = null
-        @Volatile var sendPort: Int = -1
-        @Volatile var requested = false
-        @Volatile var channelMode = 0 // 0=양쪽 1=왼쪽 2=오른쪽
-        @Volatile var gain = 100
+        /** 지금 연결돼 있다. 끊기면 설정([route])을 둔 채 다시 연결한다 */
+        @Volatile var up = false
+        var everUp = false
+        var failures = 0 // 마지막으로 연결된 뒤 연달아 실패한 횟수
+        var tcpLosses = 0
+        val route = SpeakerRoute(id, host)
+        val label: String get() = name.ifEmpty { host }
         val clock = ClockSync({ obj -> client?.send(obj) })
     }
 
@@ -70,13 +86,14 @@ object BridgeEngine {
     private var discoveryResponder: DiscoveryResponder? = null
     private val serverClock = ClockSync({ obj -> server?.sendToPeer(obj) })
     @Volatile private var serverPlayDelayMs = -1
+    /** 스피커로 재생을 막 시작해 listening이 아직 안 켜진 순간 */
+    @Volatile private var serverPlayStarting = false
 
     // 스트림
     private var player: ModeAPlayer? = null       // 이 기기에서 재생 (클라이언트 링크)
     private var sender: ModeBSender? = null       // 이 기기 소리 송신
     private var projection: MediaProjection? = null
     @Volatile private var awaitingTcpListen = false
-    @Volatile private var awaitingTcpSend = false
 
     // 공통 지연: 내가 소스일 때 스피커들의 필요 지연을 모아 정한다 / 내가 혼자 들을 때는 내 필요 지연
     private var delayCoordinator = DelayCoordinator()
@@ -102,11 +119,27 @@ object BridgeEngine {
     private var pendingSend: SendReason? = null
     private var serverSendPort = 0
 
-    // 단일 링크 자동 재연결
-    private var lastTarget: Pair<String, Int>? = null
-    @Volatile private var userDisconnected = false
-    private var reconnectAttempts = 0
-    private var desiredOutput: String? = null
+    /** 송신기를 여는 동안 멈추면 늦게 열린 송신기를 버리기 위한 번호 (메인 스레드) */
+    private var sendGeneration = 0
+
+    // 나에게 연결한 소스가 잠깐 끊겼다 돌아올 때 재생 선택을 되살린다
+    private var serverPeerId: String? = null
+    private val resumeMemory = ResumeMemory()
+
+    private lateinit var calibration: CalibrationBook
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /** 이 폰의 식별자(앱을 지우면 바뀌는 무작위 값)와 PC가 준 허용 토큰 */
+    private val identity = object : Pairing.Identity {
+        override val deviceId: String by lazy {
+            prefs().getString("deviceId", null)
+                ?: UUID.randomUUID().toString().also { prefs().edit().putString("deviceId", it).apply() }
+        }
+        override fun tokenFor(pcId: String): String? = prefs().getString("pair.$pcId", null)
+        override fun saveToken(pcId: String, token: String) {
+            prefs().edit().putString("pair.$pcId", token).apply()
+        }
+    }
 
     fun init(context: Context) {
         if (::app.isInitialized) return
@@ -119,8 +152,18 @@ object BridgeEngine {
         BridgeState.autoDelay.value = prefs.getBoolean("autoDelay", true)
         BridgeState.activeDelayMs.value =
             if (BridgeState.autoDelay.value) Protocol.AUTO_START_DELAY_MS else storedPlayoutDelay
-        BridgeState.calibrationUs.value =
-            prefs.getLong("calibrationUs", 0L).coerceIn(0L, Protocol.MAX_CALIBRATION_US)
+        // v2.10까지는 보정값이 하나뿐이었다 — 폰 스피커에서 잰 값으로 본다
+        if (prefs.contains("calibrationUs")) {
+            val old = prefs.getLong("calibrationUs", 0L)
+            prefs.edit().putLong("calibrationUs.${CalibrationBook.SPEAKER}", old).remove("calibrationUs").apply()
+        }
+        calibration = CalibrationBook(
+            load = { d -> "calibrationUs.$d".let { if (prefs.contains(it)) prefs.getLong(it, 0L) else null } },
+            save = { d, us -> prefs.edit().putLong("calibrationUs.$d", us).apply() },
+            maxUs = Protocol.MAX_CALIBRATION_US,
+        )
+        BridgeState.calibrationUs.value = calibration.currentUs
+        BridgeState.keepScreenOn.value = prefs.getBoolean("keepScreenOn", true)
         BridgeState.transportTcp.value = prefs.getBoolean("tcp", false)
         BridgeState.modeAPort.value = prefs.getInt("modeAPort", Protocol.DEFAULT_MODE_A_PORT)
         val savedOrLegacyExtraDelay = if (prefs.contains("extraDelayMs")) {
@@ -144,6 +187,27 @@ object BridgeEngine {
         startLocalServer()
         startClockTicker()
         startDelayTicker()
+        startWifiLockKeeper()
+    }
+
+    /** 소리가 흐르는 동안 Wi-Fi 절전을 막는다. Android 14부터는 화면이 켜져 있고 앱이 앞에 있을 때만 효과가 있다. */
+    private fun startWifiLockKeeper() {
+        val wm = app.getSystemService(WifiManager::class.java) ?: return
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        val lock = wm.createWifiLock(mode, "AudioBridge:stream").apply { setReferenceCounted(false) }
+        wifiLock = lock
+        scope.launch {
+            combine(BridgeState.listening, BridgeState.sending) { l, s -> l || s }.distinctUntilChanged().collect { on ->
+                runCatching { if (on) lock.acquire() else if (lock.isHeld) lock.release() }
+            }
+        }
+    }
+
+    fun setKeepScreenOn(on: Boolean) {
+        BridgeState.keepScreenOn.value = on
+        prefs().edit().putBoolean("keepScreenOn", on).apply()
     }
 
     private fun prefs() = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -177,11 +241,23 @@ object BridgeEngine {
         applyCommonDelay(if (on) delayCoordinator.currentMs else BridgeState.bufferMs.value)
     }
 
-    /** 스피커 소리 맞추기로 정해진 이 기기의 추가 지연 (µs) */
+    /** 스피커 소리 맞추기로 정해진, 지금 출력 장치의 추가 지연 (µs) */
     fun setCalibrationUs(us: Long) {
-        val v = us.coerceIn(0L, Protocol.MAX_CALIBRATION_US)
-        BridgeState.calibrationUs.value = v
-        prefs().edit().putLong("calibrationUs", v).apply()
+        calibration.set(us)
+        BridgeState.calibrationUs.value = calibration.currentUs
+    }
+
+    /** 소리가 나오는 장치가 정해지거나 바뀌었다 (메인 스레드) */
+    private fun onOutputDevice(key: String, label: String) {
+        val recalibrate = calibration.switchTo(key)
+        BridgeState.outputLabel.value = label
+        BridgeState.calibrationUs.value = calibration.currentUs
+        if (recalibrate) BridgeState.notify("소리가 $label(으)로 나와요 — 이 장치로는 아직 스피커 소리를 맞추지 않았어요")
+    }
+
+    private fun resetCommonDelay() {
+        delayCoordinator = DelayCoordinator()
+        BridgeState.activeDelayMs.value = commonDelayMs()
     }
 
     /** 내가 소스일 때 스피커들이 쓸 공통 지연 */
@@ -196,7 +272,7 @@ object BridgeEngine {
     private fun applyCommonDelay(ms: Int) {
         BridgeState.activeDelayMs.value = if (player != null) listenDelayMs() else ms
         val msg = JSONObject().put("type", "delay").put("ms", ms)
-        mainLinks().filter { it.requested }.forEach { it.client?.send(msg) }
+        mainLinks().filter { it.route.requested }.forEach { it.client?.send(msg) }
     }
 
     /** 스피커가 보고한 필요 지연 (리더 스레드) */
@@ -273,24 +349,33 @@ object BridgeEngine {
         scope.launch {
             while (true) {
                 var interval = 3000L
-                if (BridgeState.listening.value) {
+                if (BridgeState.listening.value || serverPlayStarting) {
                     val clock = if (BridgeState.isServerSession.value) serverClock
                     else mainLinks().firstOrNull()?.clock
                     clock?.tick()
                     if (clock != null) interval = clock.nextTickDelayMs()
                 }
-                delay(interval)
+                // 재생이 시작되면 기다리지 않고 바로 맞추기 시작한다
+                withTimeoutOrNull(interval) { clockKick.receive() }
             }
         }
     }
+
+    private val clockKick = Channel<Unit>(Channel.CONFLATED)
 
     private fun mainLinks(): List<Link> = synchronized(links) { links.toList() }
 
     private val serverCallbacks = object : ControlServer.Callbacks {
         override fun isBusy() = BridgeState.conn.value != ConnState.DISCONNECTED
 
-        override fun onPeerConnected(name: String, host: String) {
+        override fun onPeerConnected(name: String, host: String, deviceId: String?) {
             main.post {
+                if (BridgeState.isServerSession.value) {
+                    // 끊긴 줄 모르던 옛 연결을 같은 기기가 넘겨받았다
+                    resumeMemory.remember(serverPeerId, BridgeState.myOutput.value, SystemClock.elapsedRealtime())
+                    stopSendingAll()
+                }
+                serverPeerId = deviceId
                 serverClock.reset()
                 serverPlayDelayMs = -1
                 BridgeState.conn.value = ConnState.CONNECTED
@@ -301,14 +386,21 @@ object BridgeEngine {
                 BridgeState.myOutput.value = null
                 BridgeState.peerOutput.value = null
                 startService(BridgeService.ACTION_FOREGROUND)
+                if (resumeMemory.take(deviceId, SystemClock.elapsedRealtime())) chooseOutput("me")
             }
         }
 
-        override fun onPeerClosed() {
+        override fun onPeerClosed(byPeer: Boolean) {
             main.post {
-                if (BridgeState.isServerSession.value) resetSession("연결이 끊어졌어요")
+                if (!BridgeState.isServerSession.value) return@post
+                val id = serverPeerId
+                val output = BridgeState.myOutput.value
+                resetSession("연결이 끊어졌어요")
+                if (!byPeer) resumeMemory.remember(id, output, SystemClock.elapsedRealtime())
             }
         }
+
+        override fun onOutput(key: String, label: String) = onOutputDevice(key, label)
 
         override fun onPeerRole(rawOutput: String) {
             main.post {
@@ -327,8 +419,15 @@ object BridgeEngine {
 
         override fun canPlay() = BridgeState.myOutput.value == "me"
 
+        override fun onPlayStarting() {
+            serverClock.reset()
+            serverPlayStarting = true
+            clockKick.trySend(Unit)
+        }
+
         override fun onPlaying(playing: Boolean) {
             main.post {
+                serverPlayStarting = false
                 BridgeState.listening.value = playing
                 if (!playing) BridgeState.level.value = 0f
             }
@@ -366,7 +465,7 @@ object BridgeEngine {
 
         override fun playbackCalibrationUs(): Long = BridgeState.calibrationUs.value
 
-        override fun playbackOffsetUs(): Long? = serverClock.offsetUs
+        override fun playbackOffsetUs(): Long? = serverClock.lockedOffsetUs
     }
 
     // ---------- 검색/연결 ----------
@@ -426,10 +525,6 @@ object BridgeEngine {
             scope.launch { server?.closeSession() }
             resetSession(null)
         }
-        userDisconnected = false
-        reconnectAttempts = 0
-        desiredOutput = null
-        lastTarget = host to port
         prefs().edit().putString("lastHost", if (port == Protocol.DEFAULT_CTL_PORT) host else "$host:$port").apply()
         if (mainLinks().isEmpty()) BridgeState.conn.value = ConnState.CONNECTING
         addLink(host, port)
@@ -456,87 +551,120 @@ object BridgeEngine {
     private fun addLink(host: String, port: Int) {
         val link = Link(nextLinkId++, host, port)
         synchronized(links) { links.add(link) }
-        val client = ControlClient(
-            host = host, port = port, phoneName = BridgeState.myName.value,
-            onMessage = { obj -> onCtlMessage(link, obj) },
-            onConnected = { peer, kind -> main.post { onLinkConnected(link, peer, kind) } },
-            onDisconnected = { reason -> main.post { onLinkDropped(link, reason) } },
+        openClient(link)
+        refreshSpeakers()
+    }
+
+    /** [link]의 제어 연결을 새로 연다 (처음 연결과 재연결 공용). 이전 연결에서 늦게 온 신호는 무시한다. */
+    private fun openClient(link: Link) {
+        lateinit var client: ControlClient
+        client = ControlClient(
+            host = link.host, port = link.port, phoneName = BridgeState.myName.value,
+            identity = identity,
+            onMessage = { obj -> if (link.client === client) onCtlMessage(link, obj) },
+            onConnected = { peer, kind ->
+                main.post { if (link.client === client) onLinkConnected(link, peer, kind) }
+            },
+            onPairingWait = {
+                main.post {
+                    if (link.client === client) {
+                        val note = "PC 화면에서 '허용'을 눌러 주세요"
+                        BridgeState.connectNote.value = note
+                        if (BridgeState.conn.value == ConnState.CONNECTED) BridgeState.notify(note)
+                    }
+                }
+            },
+            onDisconnected = { reason, refusal ->
+                main.post { if (link.client === client) onLinkDropped(link, reason, refusal) }
+            },
         )
         link.client = client
         client.start()
-        refreshSpeakers()
     }
 
     fun removeSpeaker(id: Int) {
         val link = mainLinks().firstOrNull { it.id == id } ?: return
         synchronized(links) { links.remove(link) }
+        syncRun?.let { if (link in it.links) abortSpeakerSync(it, null) }
         val c = link.client
         scope.launch { c?.close() }
+        delayCoordinator.remove(id)
         refreshTargets()
         refreshSpeakers()
         if (mainLinks().isEmpty()) {
-            userDisconnected = true
             resetSession(null)
         } else {
+            refreshConn()
             refreshPrimary()
         }
     }
 
+    /** 하나라도 연결돼 있으면 연결됨, 모두 다시 연결하는 중이면 연결 중 */
+    private fun refreshConn() {
+        BridgeState.conn.value = if (mainLinks().any { it.up }) ConnState.CONNECTED else ConnState.CONNECTING
+    }
+
     private fun onLinkConnected(link: Link, peer: String, kind: String) {
         if (link !in mainLinks()) return
-        reconnectAttempts = 0
+        val first = !link.everUp
+        link.everUp = true
+        link.up = true
+        link.failures = 0
+        link.tcpLosses = 0
         link.name = peer
         link.kind = kind
-        BridgeState.conn.value = ConnState.CONNECTED
+        BridgeState.connectNote.value = null
+        refreshConn()
         refreshPrimary()
         refreshSpeakers()
         startService(BridgeService.ACTION_FOREGROUND)
-        if (mainLinks().size == 1) {
-            val restore = desiredOutput
-                ?: if (kind == "pc") prefs().getString("outputChoice", "me") else null
-            desiredOutput = null
-            if (restore != null) {
-                chooseOutput(restore)
-                return
-            }
+        if (first && mainLinks().size == 1 && kind == "pc" && BridgeState.myOutput.value == null) {
+            chooseOutput(prefs().getString("outputChoice", "me"))
+            return
         }
         sendRoleTo(link)
         evaluateRoles()
     }
 
-    private fun onLinkDropped(link: Link, reason: String?) {
-        val present = synchronized(links) { links.remove(link) }
-        if (!present) return
+    /**
+     * 스피커 하나의 연결이 끊겼다. 볼륨·좌우 설정과 소리 담기(화면 공유 동의)는 그대로 두고 그 스피커만 다시 연결한다.
+     * 다시 붙으면 [evaluateRoles]가 재생을 다시 요청한다.
+     */
+    private fun onLinkDropped(link: Link, reason: String?, refusal: Refusal?) {
+        if (link !in mainLinks()) return
+        link.client = null
+        link.up = false
+        link.peerOutput = null
+        link.route.stop()
+        link.failures++
         delayCoordinator.remove(link.id)
+        syncRun?.let { if (link in it.links) abortSpeakerSync(it, "${link.label} 연결이 끊겨 소리 맞추기를 멈췄어요") }
         refreshTargets()
-        refreshSpeakers()
-        val remaining = mainLinks()
-        if (remaining.isEmpty()) {
-            val target = lastTarget
-            if (!userDisconnected && target != null && reconnectAttempts < 5 && !BridgeState.isServerSession.value) {
-                desiredOutput = desiredOutput ?: BridgeState.myOutput.value
-                stopStreamsQuiet()
-                BridgeState.myOutput.value = null
-                BridgeState.peerOutput.value = null
-                BridgeState.conn.value = ConnState.CONNECTING
-                reconnectAttempts++
-                BridgeState.notify("연결이 끊어져 다시 연결하고 있어요 ($reconnectAttempts/5)")
-                main.postDelayed({
-                    if (!userDisconnected && BridgeState.conn.value == ConnState.CONNECTING && mainLinks().isEmpty()) {
-                        addLink(target.first, target.second)
-                    }
-                }, 3000)
-            } else {
-                resetSession(if (userDisconnected) null else (reason ?: "연결이 끊어졌어요"))
-            }
-        } else {
-            BridgeState.notify("${link.name.ifEmpty { link.host }}와의 연결이 끊어졌어요")
-            refreshPrimary()
+        val othersLeft = mainLinks().size > 1
+        if (!othersLeft) closePlayer() // 듣는 중이었다면 이 연결에서 오던 소리다
+        val next = ReconnectPolicy.next(refusal, link.everUp, link.failures, othersLeft)
+        if (next == ReconnectPolicy.Next.END) {
+            resetSession(reason ?: "연결이 끊어졌어요")
+            return
         }
+        if (next == ReconnectPolicy.Next.DROP) {
+            synchronized(links) { links.remove(link) }
+            BridgeState.notify("${link.label}: ${reason ?: "연결이 끊어졌어요"}")
+        } else {
+            val note = "${link.label}에 다시 연결하고 있어요 (${link.failures}/${ReconnectPolicy.MAX_ATTEMPTS})"
+            BridgeState.connectNote.value = note
+            BridgeState.notify(note)
+            main.postDelayed({
+                if (link in mainLinks() && link.client == null) openClient(link)
+            }, ReconnectPolicy.RETRY_DELAY_MS)
+        }
+        refreshConn()
+        refreshPrimary()
+        refreshSpeakers()
     }
 
     fun disconnect() {
-        userDisconnected = true
+        resumeMemory.forget()
         val all = mainLinks()
         synchronized(links) { links.clear() }
         scope.launch {
@@ -551,11 +679,12 @@ object BridgeEngine {
         stopStreamsQuiet()
         synchronized(links) { links.clear() }
         sendTargets = emptyList()
-        awaitingTcpListen = false
-        awaitingTcpSend = false
         pendingSend = null
+        serverPeerId = null
+        serverPlayStarting = false
         serverClock.reset()
         BridgeState.conn.value = ConnState.DISCONNECTED
+        BridgeState.connectNote.value = null
         BridgeState.isServerSession.value = false
         BridgeState.peerName.value = null
         BridgeState.peerHost.value = null
@@ -574,11 +703,11 @@ object BridgeEngine {
     }
 
     private fun stopStreamsQuiet() {
+        sendGeneration++
         val p = player; player = null
         val s = sender; sender = null
         val proj = projection; projection = null
         awaitingTcpListen = false
-        awaitingTcpSend = false
         scope.launch {
             server?.stopPlaying()
             p?.stop()
@@ -588,7 +717,7 @@ object BridgeEngine {
     }
 
     private fun refreshPrimary() {
-        val first = mainLinks().firstOrNull() ?: return
+        val first = mainLinks().let { all -> all.firstOrNull { it.up } ?: all.firstOrNull() } ?: return
         BridgeState.peerName.value = first.name.ifEmpty { first.host }
         BridgeState.peerHost.value = first.host
         BridgeState.peerKind.value = first.kind
@@ -597,19 +726,28 @@ object BridgeEngine {
 
     private fun refreshSpeakers() {
         BridgeState.speakers.value = mainLinks().map {
-            SpeakerInfo(it.id, it.name.ifEmpty { it.host }, it.kind, it.sendPort > 0, it.channelMode, it.gain)
+            SpeakerInfo(it.id, it.label, it.kind, it.route.ready, it.up, it.route.channel, it.route.gain)
         }
     }
 
     private fun refreshTargets() {
-        sendTargets = mainLinks().filter { it.sendPort > 0 }
-            .map { SendTarget(InetSocketAddress(it.host, it.sendPort), it.channelMode) }
+        val routes = mainLinks().map { it.route }
+        sendTargets = SpeakerRoutes.udpTargets(routes)
+        sender?.setTcpTarget(SpeakerRoutes.tcpTarget(routes))
     }
 
     /** 스테레오 페어: 스피커별 채널 지정 (0=양쪽 1=왼쪽 2=오른쪽) */
     fun setSpeakerChannel(id: Int, mode: Int) {
         val link = mainLinks().firstOrNull { it.id == id } ?: return
-        link.channelMode = mode.coerceIn(0, 2)
+        val before = link.route.channel
+        link.route.channel = mode.coerceIn(0, 2)
+        if (BridgeState.bSource.value == CaptureSource.INTERNAL && link.route.requested &&
+            (before == 0) != (link.route.channel == 0)
+        ) {
+            // 스테레오 ↔ 모노로 바뀌면 스피커가 출력 장치를 새로 열어야 한다 — 그 스피커만 다시 시작
+            link.route.stop()
+            evaluateRoles()
+        }
         refreshTargets()
         refreshSpeakers()
     }
@@ -617,8 +755,8 @@ object BridgeEngine {
     /** 원격 볼륨 (0~100) — 해당 스피커에 vol 메시지 전송 */
     fun setSpeakerGain(id: Int, gain: Int) {
         val link = mainLinks().firstOrNull { it.id == id } ?: return
-        link.gain = gain.coerceIn(0, 100)
-        link.client?.send(JSONObject().put("type", "vol").put("gain", link.gain))
+        link.route.gain = gain.coerceIn(0, 100)
+        link.client?.send(JSONObject().put("type", "vol").put("gain", link.route.gain))
         refreshSpeakers()
     }
 
@@ -686,22 +824,18 @@ object BridgeEngine {
                 stopSendingAll()
                 val link = all.firstOrNull() ?: return
                 val peerW = if (link.kind == "pc") "me" else link.peerOutput
-                if (all.size == 1 && peerW == "me") startListening(link) else stopListening()
+                if (all.size == 1 && link.up && peerW == "me") startListening(link) else stopListening()
             }
             "peer" -> {
                 stopListening()
-                var anyAgreed = false
-                for (l in all) {
-                    val agreed = l.kind == "pc" || l.peerOutput == "peer"
-                    if (agreed) {
-                        anyAgreed = true
-                        if (!l.requested) {
-                            l.requested = true
-                            sendModeBStart(l)
-                        }
-                    }
-                }
-                if (anyAgreed) ensureCapture()
+                val ready = all.filter { it.up && (it.kind == "pc" || it.peerOutput == "peer") }
+                if (ready.isEmpty()) return
+                // 새로 보내기 시작할 때는 지연값부터 정한다 — 시작 요청마다 다른 값이 나가면 스피커끼리 어긋난다
+                if (sender == null && pendingSend == null) resetCommonDelay()
+                val starts = SpeakerRoutes.toStart(ready.map { it.route }, BridgeState.transportTcp.value)
+                ready.filter { it.route in starts }.forEach { sendModeBStart(it) }
+                refreshTargets()
+                ensureCapture()
             }
             else -> {
                 stopListening()
@@ -722,17 +856,19 @@ object BridgeEngine {
         val p = ModeAPlayer(
             delayMsProvider = { listenDelayMs() },
             extraDelayMsProvider = { BridgeState.extraDelayMs.value },
-            offsetUsProvider = { link.clock.offsetUs },
+            offsetUsProvider = { link.clock.lockedOffsetUs },
             onStats = { _, level, _ -> BridgeState.level.value = level },
             onError = { msg ->
                 BridgeState.notify(msg)
                 main.post { failListening() }
             },
             calibrationUsProvider = { BridgeState.calibrationUs.value },
+            onOutput = { key, label -> onOutputDevice(key, label) },
         )
         player = p
         BridgeState.activeDelayMs.value = listenDelayMs()
         BridgeState.listening.value = true
+        clockKick.trySend(Unit)
         scope.launch {
             if (!tcp) {
                 if (!p.startUdp(BridgeState.modeAPort.value, c.host)) {
@@ -753,10 +889,15 @@ object BridgeEngine {
     }
 
     private fun stopListening() {
+        if (player == null) return
+        mainLinks().firstOrNull()?.client?.send(JSONObject().put("type", "modeA").put("action", "stop"))
+        closePlayer()
+    }
+
+    private fun closePlayer() {
         val p = player ?: return
         player = null
         awaitingTcpListen = false
-        mainLinks().firstOrNull()?.client?.send(JSONObject().put("type", "modeA").put("action", "stop"))
         scope.launch { p.stop() }
         BridgeState.listening.value = false
         BridgeState.level.value = 0f
@@ -777,21 +918,17 @@ object BridgeEngine {
 
     private fun sendModeBStart(link: Link) {
         val ch = if (BridgeState.bSource.value == CaptureSource.INTERNAL) 2 else 1
-        val single = mainLinks().size == 1
-        val tcp = BridgeState.transportTcp.value && single
         link.client?.send(
             JSONObject().put("type", "modeB").put("action", "start")
                 .put("sampleRate", Protocol.SAMPLE_RATE).put("channels", ch)
                 .put("codec", Protocol.CODEC_PCM16)
-                .put("transport", if (tcp) "tcp" else "udp")
+                .put("transport", if (link.route.tcp) "tcp" else "udp")
                 .put("delayMs", commonDelayMs())
         )
     }
 
     private fun ensureCapture() {
         if (sender != null || pendingSend != null) return
-        delayCoordinator = DelayCoordinator()
-        BridgeState.activeDelayMs.value = commonDelayMs()
         pendingSend = SendReason.CLIENT
         BridgeState.sendPending.value = true
         BridgeState.sendSetup.tryEmit(Unit)
@@ -828,10 +965,14 @@ object BridgeEngine {
 
     /** UI: 권한/동의가 불가능하거나 거부됨 */
     fun cancelSend(message: String?) {
+        sendGeneration++
+        val proj = projection
+        projection = null
+        runCatching { proj?.stop() }
         val wasServer = pendingSend == SendReason.SERVER
         pendingSend = null
         BridgeState.sendPending.value = false
-        mainLinks().forEach { it.requested = false }
+        stopSpeakers()
         if (BridgeState.myOutput.value == "peer") {
             BridgeState.myOutput.value = null
             sendRoleAll()
@@ -869,79 +1010,113 @@ object BridgeEngine {
             main.post { cancelSend("화면 소리 공유가 거부되었어요 — 마이크로는 보낼 수 있어요") }
             return
         }
-        projection = proj
         proj.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                main.post { if (BridgeState.sending.value || BridgeState.sendPending.value) stopSendingAndClear() }
+                main.post {
+                    if (projection !== proj) return@post // 앱이 스스로 끝낸 것
+                    projection = null
+                    val locked = app.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == true
+                    stopSendingAndClear()
+                    BridgeState.notify(
+                        if (locked) "화면이 잠겨서 안드로이드가 소리 보내기를 멈췄어요 — 보내는 동안은 화면을 켜 두세요"
+                        else "화면 소리 공유가 끝나서 보내기를 멈췄어요"
+                    )
+                }
             }
         }, main)
-        main.post { proceedSend() }
+        main.post {
+            if (pendingSend == null) { // 동의하는 사이 취소됐다
+                runCatching { proj.stop() }
+                return@post
+            }
+            projection = proj
+            proceedSend()
+        }
     }
+
+    /** 지금 쓰고 있는 소리 담기 종류 — 포그라운드 서비스가 갱신될 때 이 종류만 유지한다 */
+    fun capturesProjection() = projection != null
+    fun capturesMic() = sender?.capturesMic == true
 
     private fun proceedSend() {
         when (pendingSend) {
-            SendReason.CLIENT -> {
-                val single = mainLinks().size == 1
-                val tcp = BridgeState.transportTcp.value && single
-                if (tcp) {
-                    val t = sendTargets.firstOrNull()
-                    if (t == null) {
-                        awaitingTcpSend = true // modeB ok 대기
-                    } else {
-                        scope.launch { startSender(tcpTarget = t.addr) }
-                    }
-                } else {
-                    scope.launch { startSender(tcpTarget = null) }
-                }
-            }
+            // 목적지는 스피커가 응답하는 대로 refreshTargets가 채운다
+            SendReason.CLIENT -> startSender()
             SendReason.SERVER -> {
                 val host = BridgeState.peerHost.value ?: run { cancelSend(null); return }
-                val target = SendTarget(InetSocketAddress(host, serverSendPort))
-                scope.launch { startSender(tcpTarget = null, fixedTargets = listOf(target)) }
+                startSender(fixedTargets = listOf(SendTarget(InetSocketAddress(host, serverSendPort))))
             }
             null -> {}
         }
     }
 
-    private fun startSender(tcpTarget: InetSocketAddress?, fixedTargets: List<SendTarget>? = null) {
+    private fun startSender(fixedTargets: List<SendTarget>? = null) {
+        val generation = ++sendGeneration
         val s = ModeBSender(
             targetsProvider = { fixedTargets ?: sendTargets },
-            tcpTarget = tcpTarget,
             source = BridgeState.bSource.value,
             projection = projection,
             onLevel = { BridgeState.level.value = it },
             onError = { msg ->
                 BridgeState.notify(msg)
-                main.post { stopSendingAndClear() }
+                main.post { if (generation == sendGeneration) stopSendingAndClear() }
             },
+            onTcpLost = { main.post { if (generation == sendGeneration) onTcpLost() } },
         )
-        if (s.start()) {
-            sender = s
+        scope.launch {
+            val ok = s.start()
             main.post {
+                if (generation != sendGeneration) { // 여는 사이 멈췄다
+                    s.stop()
+                    return@post
+                }
+                if (!ok) {
+                    cancelSend(null)
+                    return@post
+                }
+                sender = s
                 pendingSend = null
                 BridgeState.sending.value = true
                 BridgeState.sendPending.value = false
+                refreshTargets()
                 refreshSpeakers()
             }
-        } else {
-            main.post { cancelSend(null) }
         }
     }
 
+    /** 제어 연결은 살아 있는데 TCP 소리 통로만 끊겼다 — 스피커에 다시 받을 준비를 시킨다. */
+    private fun onTcpLost() {
+        val link = mainLinks().firstOrNull { it.up && it.route.tcp && it.route.requested } ?: return
+        if (++link.tcpLosses > MAX_TCP_LOSSES) {
+            BridgeState.notify("${link.label}(으)로 소리를 보낼 수 없어요")
+            stopSendingAndClear()
+            return
+        }
+        link.route.stop()
+        refreshTargets()
+        refreshSpeakers()
+        main.postDelayed({ evaluateRoles() }, 1000)
+    }
+
+    private const val MAX_TCP_LOSSES = 5
+
+    /** 재생을 요청해 둔 스피커들에 멈추라고 알린다. */
+    private fun stopSpeakers() {
+        mainLinks().filter { it.route.requested }.forEach {
+            it.route.stop()
+            it.client?.send(JSONObject().put("type", "modeB").put("action", "stop"))
+        }
+        refreshTargets()
+        refreshSpeakers()
+    }
+
     private fun stopSendingAll() {
+        sendGeneration++
         if (sender == null && !BridgeState.sendPending.value && pendingSend == null) return
         syncRun?.let { abortSpeakerSync(it, null) }
         val s = sender; sender = null
         val proj = projection; projection = null
         pendingSend = null
-        awaitingTcpSend = false
-        val stops = mainLinks().filter { it.requested }
-        stops.forEach {
-            it.requested = false
-            it.sendPort = -1
-            it.client?.send(JSONObject().put("type", "modeB").put("action", "stop"))
-        }
-        refreshTargets()
         scope.launch {
             s?.stop()
             runCatching { proj?.stop() }
@@ -949,7 +1124,7 @@ object BridgeEngine {
         BridgeState.sending.value = false
         BridgeState.sendPending.value = false
         BridgeState.level.value = 0f
-        refreshSpeakers()
+        stopSpeakers()
     }
 
     private fun stopSendingAndClear() {
@@ -989,28 +1164,19 @@ object BridgeEngine {
             }
             "modeB" -> when (obj.optString("status")) {
                 "ok" -> main.post {
-                    val tcp = BridgeState.transportTcp.value && mainLinks().size == 1
-                    val port = obj.optInt(if (tcp) "tcpPort" else "udpPort", -1)
-                    if (port !in 1..65535) return@post
-                    link.sendPort = port
+                    if (!link.route.onOk(obj.optInt("udpPort", -1), obj.optInt("tcpPort", -1))) return@post
                     refreshTargets()
                     refreshSpeakers()
-                    if (link.gain != 100) {
-                        link.client?.send(JSONObject().put("type", "vol").put("gain", link.gain))
-                    }
-                    if (awaitingTcpSend && tcp) {
-                        awaitingTcpSend = false
-                        val t = InetSocketAddress(link.host, port)
-                        scope.launch { startSender(tcpTarget = t) }
+                    if (link.route.gain != 100) {
+                        link.client?.send(JSONObject().put("type", "vol").put("gain", link.route.gain))
                     }
                 }
                 "error" -> main.post {
-                    link.requested = false
-                    link.sendPort = -1
+                    link.route.stop()
                     refreshTargets()
                     refreshSpeakers()
-                    BridgeState.notify("${link.name.ifEmpty { link.host }}: " + obj.optString("message", "보내기 실패"))
-                    if (mainLinks().none { it.sendPort > 0 } && pendingSend == null && sender != null) {
+                    BridgeState.notify("${link.label}: " + obj.optString("message", "보내기 실패"))
+                    if (mainLinks().none { it.route.requested || !it.up } && pendingSend == null && sender != null) {
                         stopSendingAll()
                     }
                 }
@@ -1028,7 +1194,7 @@ object BridgeEngine {
     fun requestSpeakerSync() {
         if (syncRun != null) return
         val s = sender
-        val targets = mainLinks().filter { it.sendPort > 0 }
+        val targets = mainLinks().filter { it.route.ready }
         if (BridgeState.isServerSession.value || s == null || !BridgeState.sending.value) {
             BridgeState.notify("이 폰에서 스피커로 소리를 보내는 중에 쓸 수 있어요")
             return
@@ -1121,7 +1287,7 @@ object BridgeEngine {
                         l.client?.send(JSONObject().put("type", "sync").put("action", "set").put("calUs", cal.getValue(l.id)))
                     }
                     val summary = run.links.joinToString(", ") {
-                        "${it.name.ifEmpty { it.host }} +${"%.1f".format(cal.getValue(it.id) / 1000.0)}ms"
+                        "${it.label} +${"%.1f".format(cal.getValue(it.id) / 1000.0)}ms"
                     }
                     endSpeakerSync("스피커 소리를 맞췄어요: $summary")
                 }.onFailure { endSpeakerSync(it.message ?: "스피커 소리를 맞추지 못했어요") }
@@ -1134,11 +1300,11 @@ object BridgeEngine {
         val template = SyncChirp.template(Protocol.SAMPLE_RATE)
         val late = HashMap<Int, Double>()
         for (l in run.links) {
-            val ack = run.acks[l.id] ?: error("${l.name.ifEmpty { l.host }}가 응답하지 않았어요 (앱을 최신으로 업데이트해 주세요)")
+            val ack = run.acks[l.id] ?: error("${l.label}가 응답하지 않았어요 (앱을 최신으로 업데이트해 주세요)")
             late[l.id] = SyncCalibration.measureLateUs(
                 samples, recStartUs.toDouble(), Protocol.SAMPLE_RATE,
                 run.tones.getValue(l.id), run.delayMs * 1000.0 + ack.second, template,
-            ) ?: error("${l.name.ifEmpty { l.host }} 시험음을 못 들었어요 — 볼륨을 올리고 폰 가까이 두세요")
+            ) ?: error("${l.label} 시험음을 못 들었어요 — 볼륨을 올리고 폰 가까이 두세요")
         }
         return SyncCalibration.compute(late, run.acks.mapValues { it.value.first })
     }

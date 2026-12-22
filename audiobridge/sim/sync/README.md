@@ -14,6 +14,7 @@ bash audiobridge/sim/sync/run.sh --diag     # 기기별 시계 오차·소리 �
 | 파일 | 역할 |
 |---|---|
 | `net/ClockSync.kt` | 소스 시계 → 수신 시계 오프셋·속도 차 추정 |
+| `audio/PlaybackClock.kt` | 재생 시각을 한 시계로 변환, 시계 동기를 기다리는 무음 구간 |
 | `audio/PlayoutScheduler.kt` | 샘플 단위 재생 판단 (무음/건너뛰기/1~2샘플 빼기·반복) |
 | `audio/CaptureTimeline.kt` | 송신 타임스탬프 = 첫 샘플이 녹음된 시각 |
 | `audio/DelayAdvisor.kt` | 자동 공통 지연 (스피커의 필요 지연 추정 + 소스의 결정) |

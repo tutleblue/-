@@ -15,14 +15,18 @@ import kotlin.concurrent.thread
  * 컨트롤 채널 (TCP, JSON Lines — PROTOCOL.md §2). 폰이 클라이언트.
  * send()는 큐에 넣기만 하므로 어느 스레드에서든 호출 가능(메인 스레드 포함).
  * 콜백은 내부 스레드에서 호출된다.
+ *
+ * PC는 처음 보는 폰이면 사용자에게 허용할지 묻는다(§2.1). 그동안은 hello가 오지 않고 [onPairingWait]이 불린다.
  */
 class ControlClient(
     val host: String,
     val port: Int,
     private val phoneName: String,
+    private val identity: Pairing.Identity,
     private val onMessage: (JSONObject) -> Unit,
     private val onConnected: (peerName: String, peerKind: String) -> Unit,
-    private val onDisconnected: (reason: String?) -> Unit,
+    private val onPairingWait: () -> Unit,
+    private val onDisconnected: (reason: String?, refusal: Refusal?) -> Unit,
 ) {
     @Volatile private var socket: Socket? = null
     @Volatile private var closed = false
@@ -41,7 +45,10 @@ class ControlClient(
                 val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
                 startWriter(writer)
                 startPing()
-                send(JSONObject().put("type", "hello").put("name", phoneName).put("version", Protocol.VERSION))
+                send(
+                    JSONObject().put("type", "hello").put("name", phoneName)
+                        .put("version", Protocol.VERSION).put("deviceId", identity.deviceId)
+                )
                 lastPong = SystemClock.elapsedRealtime()
                 var gotHello = false
                 while (!closed) {
@@ -72,6 +79,19 @@ class ControlClient(
                                 onMessage(obj)
                             }
                         "bye" -> break
+                        "pair" -> onPair(obj)
+                        "error" -> {
+                            val refusal = when (obj.optString("code")) {
+                                "busy" -> Refusal.BUSY
+                                "denied" -> Refusal.DENIED
+                                else -> null
+                            }
+                            if (refusal != null) {
+                                fail(obj.optString("message", "상대 기기가 연결을 거절했어요"), refusal)
+                                return@thread
+                            }
+                            onMessage(obj)
+                        }
                         else -> onMessage(obj)
                     }
                 }
@@ -79,6 +99,19 @@ class ControlClient(
             } catch (e: Exception) {
                 fail(e.message ?: "연결 실패")
             }
+        }
+    }
+
+    private fun onPair(obj: JSONObject) {
+        val pcId = obj.optString("pcId").take(64)
+        when (obj.optString("action")) {
+            "challenge" -> {
+                // 토큰이 없으면(앱을 다시 깐 경우) 빈 증명을 보내고, PC가 사용자에게 다시 묻는다
+                val proof = identity.tokenFor(pcId)?.let { Pairing.proof(it, obj.optString("nonce")) } ?: ""
+                send(JSONObject().put("type", "pair").put("action", "proof").put("proof", proof))
+            }
+            "grant" -> if (pcId.isNotEmpty()) identity.saveToken(pcId, obj.optString("token").take(128))
+            "wait" -> onPairingWait()
         }
     }
 
@@ -122,12 +155,12 @@ class ControlClient(
         return true
     }
 
-    private fun fail(reason: String?) {
+    private fun fail(reason: String?, refusal: Refusal? = null) {
         if (closed) return
         closed = true
         wakeWriter()
         runCatching { socket?.close() }
-        onDisconnected(reason)
+        onDisconnected(reason, refusal)
     }
 
     /** 사용자가 직접 끊을 때 — onDisconnected 콜백 없이 정리. 비차단. */

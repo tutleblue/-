@@ -31,7 +31,7 @@
      대체/선택 옵션**으로 제공. 모드 B의 소스는 사용자가 ①마이크 ②내부 캡처 중 선택.
 3. **코덱:** 기본 PCM 16-bit 48kHz 스테레오. 대역폭 옵션으로 Opus 압축 선택 가능.
 4. **전송:** 기본 UDP(저지연), 옵션 TCP(안정성). 연구·플랫폼 수치 기반 공학 기준선 100ms는
-   문서에 보존하되 제품은 공통 재생 대기 600ms로 시작하고 600–2000ms를 200ms 단위로 선택한다.
+   문서에 보존한다. 공통 재생 대기는 v2.10부터 **자동**(측정한 만큼, 하한 40ms)이고 수동은 40–2000ms다.
    수신기별 보정은 추가 지연 0–300ms 한 방향만 제공하며 물리 음향 자동 맞춤은 선택 기능이다.
 5. **연결:** LAN 자동 검색(NSD/mDNS 또는 UDP 브로드캐스트) + 수동 IP:포트 입력 둘 다.
 6. **안드로이드:** Kotlin, Gradle, `minSdk 26`, 최신 안정 `targetSdk`. 재생 `AudioTrack`,
@@ -262,6 +262,21 @@ audiobridge/
   `latest.json`이 2.7.19에 머물러 있었다. `claude/gracious-albattani-c6e0b9`에서 build.yml을 수동 실행(workflow_dispatch)해
   롤링 릴리스를 교체: versionCode 25 / 2.10.25, 태그 v1.0.0-build → 414f5cb. 공개 URL에서 APK(6,598,863B)·EXE(162,198,147B)를
   다시 받아 SHA-256이 latest.json과 일치함을 확인. 이후 배포도 같은 방법(브랜치 push는 PR #2 브랜치만 자동 배포).
+- [x] v2.11 1단계 (사용자: "앱 상태 확인하고 고칠 부분 기획해 봐" → 계획 승인). 코드를 읽어 찾은 결함을 고쳤다. **실기기 미검증.**
+  ① **폰 스피커 무음**: `AudioTrack.getTimestamp`(잠든 시간 제외)와 `elapsedRealtimeNanos`(포함)를 그대로 비교해, 부팅 뒤
+  잠든 시간만큼 "아직 이르다"고 보고 무음만 냈다(v2.4부터). `audio/PlaybackClock.kt`가 한 시계로 바꾼다.
+  ② **재생 시작 직후 어긋남**: 시계 동기를 바로, 60ms 간격으로 시작하고 표본 8개까지(최대 1초) 무음으로 기다린다(`OffsetGate`).
+  ③ **PC 연결 허용**: 처음 보는 기기는 PC 화면에서 묻고, 허용한 기기는 토큰 HMAC으로 확인한다(`windows/Pairing.cs`,
+  `net/Pairing.kt`, PROTOCOL §2.1). 사용 중에는 다른 기기의 접속을 거절한다.
+  ④ **연결 관리**: 판단을 `net/LinkPolicy.kt`로 뗐다. 스피커마다 전송 방식을 기억하고(두 대가 되면 TCP→UDP), 끊긴 스피커만
+  설정을 둔 채 다시 연결하며, 그동안 소리 담기(화면 공유 동의)를 유지한다. 스피커 폰은 1분 안에 돌아온 같은 소스면
+  "이 기기" 선택을 되살린다. 지연 초기화는 시작 요청보다 먼저 한다. 재생 중 좌우 채널을 바꾸면 그 스피커만 다시 시작한다.
+  ⑤ **절전**: 소리가 흐르는 동안 `WifiLock` + 화면 켜 두기(설정에서 끌 수 있음). 화면 공유가 시스템에 의해 끝나면 이유를 알린다.
+  ⑥ **보정값을 출력 장치별로** 저장한다(`audio/CalibrationBook.kt`). 옛 값은 폰 스피커 값으로 옮긴다.
+  ⑦ **윈도우**: 기본 출력 장치가 바뀌거나 빠지면 재생과 캡처를 새 장치로 다시 연다(`OutputDeviceWatcher.cs`). 버퍼는 3초.
+  시험: `sim/logic`(연결 판단·보정·TCP 통로), `sim/pairing`(C#), `sim/sync` [4] 잠든 폰 [5] 시작 직후 3초를 추가했다.
+  알려진 한계: PC의 보정값은 출력 장치를 구분하지 않는다. 통신은 암호화하지 않는다.
+
 **v2.4 검증 상태:** 로컬 Windows Release 빌드·win-x64 단일 EXE publish 경고/오류 0. GitHub Actions
 run `29264763836` 성공(Android APK/AAB + Windows EXE + 배포 패키지 + 릴리스 게시 전 단계 통과).
 배포 버전 `2.4.13`, 자산 5개(`APK`, `AAB`, 직접 `EXE`, `ZIP`, `latest.json`) 확인. `latest.json`의
@@ -303,18 +318,19 @@ APK 6,582,319 bytes의 SHA-256은
 digest에 모두 일치했다. 실제 Android↔Android 및 Android↔Windows 음향 왕복 실기기 검출은 아직
 수행하지 않았으므로 자동 맞춤의 현장 성공률은 검증 완료로 표기하지 않는다.
 
-**빌드 환경 특이사항 (중요):** 현재 Windows 작업 환경에서는 셸에 JDK/SDK 변수가 기본 설정되지
-않는다. Android 빌드 전 `JAVA_HOME=C:\Program Files\Android\Android Studio1\jbr`,
-`ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk`를 지정한다. Platform 35와 Build Tools 34는
-설치돼 있다. Windows는 설치된 .NET 8 SDK로 로컬 빌드된다. 최종 배포는 여전히
-**GitHub Actions**(`.github/workflows/build.yml`)가 APK/AAB/단일 EXE를 같은 버전으로 만들고 롤링
-릴리스를 교체하는 유일한 기준이며, 로컬 산출물만으로 배포 완료를 주장하지 않는다.
+**빌드 환경 특이사항 (중요):** 2026-12 현재 이 Windows PC에는 JDK도 .NET SDK도 없다(예전에 적어 둔 Android Studio
+JBR 경로는 더는 없다). 컴파일과 시뮬레이션은 PR의 GitHub Actions에서 확인한다. 로컬에서 하려면 JDK 17과 .NET 8 SDK를
+설치한다. 최종 배포는 여전히 **GitHub Actions**(`.github/workflows/build.yml`)가 APK/AAB/단일 EXE를 같은 버전으로 만들고
+롤링 릴리스를 교체하는 유일한 기준이며, 로컬 산출물만으로 배포 완료를 주장하지 않는다.
 
-**다음 할 일:** v2.8.1 PR(빌드 전용 CI) 통과 → PR #2 브랜치로 병합해 롤링 릴리스 게시·공개 APK/EXE 해시 확인
-→ **Wi-Fi Direct 실기기 확인**(폰 두 대: 검색→초대 수락→그룹장/비그룹장 양쪽에서 스트림 시작, 앱 전환 후
-복귀해도 스피커 목록이 1대로 유지되는지, 거절 시 45초 안에 "연결 중" 해제) → Android 두 대 및
-Android↔Windows에서 조용한 방/소음 환경으로 자동 맞춤 성공·실패 보존 동작 확인 → 소스 기기를
-음소거하고 10분 이상 재생하며 선택한 공통 지연과 기기별 추가 지연의 체감 시차/드리프트 측정.
+**다음 할 일:**
+1. **실기기 첫 확인**: 몇 시간 켜 두어 잠든 적이 있는 폰을 스피커로 연결한다. v2.10.25에서 무음인지, v2.11에서 소리가 나는지
+   비교한다. ①의 원인이 맞는지는 여기서 확정된다.
+2. 이어서 확인: PC 허용 카드(처음, 두 번째, 거절), "안정" 방식에서 두 번째 스피커 추가, 스피커 Wi-Fi를 껐다 켜기, 화면 잠금,
+   이어폰 연결, PC 출력 장치 바꾸기, Wi-Fi Direct(초대 수락, 앱 전환 뒤 복귀, 거절).
+3. 스피커 두 대를 마이크 하나로 녹음해 싱크 오차를 잰다(p95 5ms 이하면 함께 듣기 합격, 1ms 이하면 공간 음향으로).
+4. 측정에서 나쁘게 나온 순서대로 싱크 품질을 고친다. 그 뒤 기능: 오프라인 방(소스가 그룹장 + QR), 스피커 대기 모드,
+   음악 파일 함께 듣기, 음량 맞추기, 공간 음향 1차.
 
 ## 7. 다른 LLM/새 세션 인수 체크리스트
 
@@ -330,7 +346,8 @@ Android↔Windows에서 조용한 방/소음 환경으로 자동 맞춤 성공·
    + 사용자 추가 지연(0–300ms)으로 늦추기만 가능하다. 스피커 소리 맞추기 실패 시 기존 값을 바꾸지 않는다. 다른 앱이
    소스 기기에 직접 내는 원음은 AudioBridge가 늦출 수 없으므로 그 경로까지 동기화됐다고 주장하지 않는다.
 5. 가상 시뮬레이션: `python3 audiobridge/sim/sim.py`(프로토콜·지터·역할), `bash audiobridge/sim/sync/run.sh`(동기 재생 — 실제 코드),
-   `bash audiobridge/sim/p2p/run.sh`(Wi-Fi Direct 가상 폰). 동기 코드를 바꾸면 Kotlin·C# 판을 함께 바꾸고 sync 시뮬을 돌린다.
+   `bash audiobridge/sim/p2p/run.sh`(Wi-Fi Direct 가상 폰), `bash audiobridge/sim/logic/run.sh`(연결 판단),
+   `dotnet run --project audiobridge/sim/pairing`(PC 연결 허용). 동기 코드를 바꾸면 Kotlin·C# 판을 함께 바꾸고 sync 시뮬을 돌린다.
    최소 검증 명령: Windows `dotnet build audiobridge/windows/AudioBridgeWin.csproj -c Release`, Android
    `cd audiobridge/android && ./gradlew --no-daemon compileReleaseKotlin`. 이후 Actions 성공과 릴리스 해시까지 본다.
 6. 작업을 끝낼 때 이 문서의 현재 상태·검증 결과·다음 할 일을 갱신한다. 확인하지 않은 실기기 결과를

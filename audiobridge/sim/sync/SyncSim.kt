@@ -5,6 +5,8 @@ import app.audiobridge.audio.CaptureTimeline
 import app.audiobridge.audio.DelayAdvisor
 import app.audiobridge.audio.DelayCoordinator
 import app.audiobridge.audio.JitterBuffer
+import app.audiobridge.audio.OffsetGate
+import app.audiobridge.audio.PlaybackClock
 import app.audiobridge.audio.PlayoutScheduler
 import app.audiobridge.audio.SyncCalibration
 import app.audiobridge.audio.SyncChirp
@@ -29,6 +31,7 @@ import kotlin.system.exitProcess
  * 비교용 기존 재생 판단(ModeAPlayer.playLoop의 5ms 프레임 판단)은 아래 legacyStep에 그대로 옮겼다.
  *
  * 가상 세계(모든 시간은 '진짜 시간' µs 기준):
+ *  - 폰은 부팅 뒤 잠든 시간만큼 두 시계(elapsedRealtimeNanos / System.nanoTime)가 벌어져 있다. AudioTrack의 재생 시각은 뒤쪽 시계다.
  *  - 기기마다 단조시계 오프셋·속도 오차(ppm), 오디오 칩(ADC/DAC) 속도 오차(ppm)가 다르다.
  *  - 송신: 캡처 드라이버가 20ms씩 몰아서 넘겨주고, read() 완료 시각이 흔들린다(스레드 선점 포함).
  *  - Wi-Fi: 기본 지연 + 로그정규 지터 + 드문 스파이크 + 몰아서 멈추는 구간(stall) + 손실, 링크별 FIFO.
@@ -106,11 +109,13 @@ class DeviceSpec(
     val name: String,
     val sysPpm: Double, val dacPpm: Double,
     val bufferMs: Int, val dspUs: Double, val headNoiseUs: Double,
+    /** 부팅 뒤 잠든 시간(µs) — 재생 시각을 주는 시계는 이만큼 뒤처져 있다 */
+    val sleptUs: Double = 0.0,
 )
 
 val RECEIVERS = listOf(
-    DeviceSpec("폰A 저지연", sysPpm = 12.0, dacPpm = -35.0, bufferMs = 20, dspUs = 2_300.0, headNoiseUs = 150.0),
-    DeviceSpec("폰B 보급형", sysPpm = -28.0, dacPpm = 80.0, bufferMs = 40, dspUs = 9_100.0, headNoiseUs = 400.0),
+    DeviceSpec("폰A 저지연", sysPpm = 12.0, dacPpm = -35.0, bufferMs = 20, dspUs = 2_300.0, headNoiseUs = 150.0, sleptUs = 3 * 3600e6),
+    DeviceSpec("폰B 보급형", sysPpm = -28.0, dacPpm = 80.0, bufferMs = 40, dspUs = 9_100.0, headNoiseUs = 400.0, sleptUs = 0.7e6),
     DeviceSpec("Windows PC", sysPpm = 6.0, dacPpm = 20.0, bufferMs = 30, dspUs = 1_400.0, headNoiseUs = 250.0),
 )
 const val SRC_ADC_PPM = 25.0
@@ -123,6 +128,7 @@ enum class Clk { V28, NEW }
 /** 시계 동기 구현을 바꿔 끼우는 어댑터. 간격은 각 버전의 BridgeEngine 타이머와 같게 한다. */
 interface ClockAdapter {
     fun tick(); fun onReply(t0: Long, t1: Long); val offsetUs: Long?; fun nextTickDelayMs(): Long
+    val lockedOffsetUs: Long? get() = offsetUs
 }
 
 /** 공통 지연을 자동으로 정하는 설정값 (Config.delayMs에 넣는다) */
@@ -134,6 +140,14 @@ enum class Comp { NONE, MS, EXACT, MEASURED }
 class Config(
     val net: NetProfile, val delayMs: Int, val srcTs: SrcTs, val sched: Sched,
     val comp: Comp, val seconds: Int, val seed: Int = 7, val diag: Boolean = false, val clk: Clk = Clk.NEW,
+    /** v2.10까지의 결함 재현: 잠든 시간이 빠진 재생 시각을 그대로 비교한다 */
+    val mixedClocks: Boolean = false,
+    /** 스트림이 시작되고 이만큼 뒤에 시계 동기를 시작한다 (null이면 스트림보다 먼저 맞춰 둔다) */
+    val clockStartUs: Double? = null,
+    /** 시계 동기를 기다리는 무음 구간을 쓴다 (끄면 v2.10까지처럼 도착 기준으로 바로 재생) */
+    val gate: Boolean = true,
+    /** 재생 시작 직후 이만큼(µs)만 잰다 */
+    val earlyUs: Double? = null,
 )
 
 class Result(
@@ -157,6 +171,7 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
                 override fun tick() = c.tick()
                 override fun onReply(t0: Long, t1: Long) = c.onReply(t0, t1)
                 override val offsetUs get() = c.offsetUs
+                override val lockedOffsetUs get() = c.lockedOffsetUs
                 override fun nextTickDelayMs() = c.nextTickDelayMs()
             }
         }
@@ -204,9 +219,14 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
 
     /** 앱이 AudioTrack.getTimestamp로 계산하는 '다음 쓰는 샘플의 재생 시각'(이 기기 시계) + 관측 잡음 */
     fun presentLocalUs(t: Double): Long {
-        val pendingUs = (written - pos) * US_PER_SAMPLE
         val noise = rng.nextDouble(-1.0, 1.0) * spec.headNoiseUs * 1.7   // σ≈headNoise 인 균등 잡음
-        return (local(t) + pendingUs + noise).roundToLong()
+        // AudioTrack.getTimestamp: 재생 헤드의 프레임 번호와 그 시각 — 시각은 잠든 시간이 빠진 시계로 온다
+        val monoNow = local(t) - spec.sleptUs
+        val tsFrame = pos.toLong()
+        val tsMono = (monoNow - (pos - tsFrame) * US_PER_SAMPLE + noise).roundToLong()
+        if (cfg.mixedClocks) return tsMono + ((written - tsFrame) * US_PER_SAMPLE).toLong()
+        return PlaybackClock.fromTimestamp(tsFrame, tsMono, written, FS, monoNow.toLong(), local(t).toLong())
+            ?: error("재생 시각을 버림: ${spec.name}")
     }
 
     private fun inWindow(t: Double) = t in measureFrom..measureTo
@@ -240,6 +260,8 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
     fun offsetFor(headTs: Long, t: Double): Long =
         onThisDevice { clock.offsetUs } ?: (fallbackOffset ?: (local(t).toLong() - headTs).also { fallbackOffset = it })
 
+    private val gate = OffsetGate()
+
     /** ModeAPlayer.playLoop 한 바퀴 (기존 방식 그대로) */
     fun legacyStep(t: Double): Double {
         val head = jitter.peek()
@@ -264,7 +286,10 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
             val d = sched.decide(null, 0)
             countGap(t, loss = false); return write(t, d.samples, -1, 0)
         }
-        val target = head.tsUs + offsetFor(head.tsUs, t) + delayMs * 1000L + extraUs.roundToLong() +
+        val offset = if (!cfg.gate) offsetFor(head.tsUs, t)
+            else gate.resolve(onThisDevice { clock.lockedOffsetUs }, head.tsUs, local(t).toLong())
+        if (offset == null) return write(t, sched.decide(null, 0).samples, -1, 0)
+        val target = head.tsUs + offset + delayMs * 1000L + extraUs.roundToLong() +
             (cursor * US_PER_SAMPLE).roundToLong()
         val d = sched.decide(presentLocalUs(t) - target, FRAME - cursor)
         val k = frameOf(head.data)
@@ -321,7 +346,8 @@ fun simulate(cfg: Config): Result {
             it.extraUs = if (cfg.comp == Comp.MS) (need / 1000).roundToInt() * 1000.0 else need
         }
     }
-    val warmup = streamStart + if (cfg.comp == Comp.MEASURED) 20e6 else 10e6
+    val warmup = if (cfg.earlyUs != null) streamStart
+        else streamStart + if (cfg.comp == Comp.MEASURED) 20e6 else 10e6
     val tailUs = (if (cfg.delayMs == AUTO) 1_000 else cfg.delayMs) * 1000.0
     rxs.forEach { it.measureFrom = warmup; it.measureTo = totalUs - tailUs - 200_000 }
 
@@ -343,7 +369,8 @@ fun simulate(cfg: Config): Result {
             // BridgeEngine의 시계 동기 타이머와 같은 간격 (ClockSync가 정한다)
             sim.at(sim.now + rx.onThisDevice { rx.clock.nextTickDelayMs() } * 1000.0) { ticker() }
         }
-        sim.at(rng.nextDouble(0.0, 50_000.0)) { ticker() }
+        val firstTick = rng.nextDouble(0.0, 50_000.0) + (cfg.clockStartUs?.let { streamStart + it } ?: 0.0)
+        sim.at(firstTick) { ticker() }
     }
 
     // 송신: 캡처 드라이버가 20ms씩 넘겨주면 5ms 프레임 4개를 연달아 읽어 보낸다
@@ -452,6 +479,7 @@ fun simulate(cfg: Config): Result {
     for (f in 0 until k) {
         val c = captureTrue[f]
         if (c < warmup || c > totalUs - tailUs - 500_000) continue
+        if (cfg.earlyUs != null && c > streamStart + cfg.earlyUs) continue
         eligible++
         for (rx in rxs) if (rx.arrived[f]) { arrivedCount++; if (rx.emission[f].isNaN()) lateCount++ }
         val e = rxs.map { it.emission[f] }
@@ -600,6 +628,27 @@ fun main(args: Array<String>) {
         if (net === GOOD && (r.latencyMs > 150 || r.lateFraction > 0.005)) failures += "자동 지연: 좋은 Wi-Fi에서 150ms 이하·못 낸 프레임 0.5% 미만을 못 지킴"
         if (!(r.syncP99 <= 2.0)) failures += "자동 지연: ${net.label} 싱크 p99 ${f2(r.syncP99)}ms > 2ms"
     }
+
+    println("\n[4] 잠든 적이 있는 폰 — 재생 시각(잠든 시간 제외)과 목표 시각(포함)의 시계를 맞추는가")
+    val sleepOld = simulate(Config(GOOD, 200, SrcTs.HW, Sched.SAMPLE, Comp.EXACT, 30, mixedClocks = true))
+    val sleepNew = simulate(Config(GOOD, 200, SrcTs.HW, Sched.SAMPLE, Comp.EXACT, 30))
+    println("  - v2.10까지(시계 섞임): 세 스피커가 함께 낸 프레임 ${f1(sleepOld.coverage * 100)}%")
+    println("  - 지금: ${f1(sleepNew.coverage * 100)}%, 싱크 p99 ${f2(sleepNew.syncP99)}ms")
+    if (sleepOld.coverage > 0.01) failures += "잠든 폰 재현 실패: 옛 계산식인데 소리가 남"
+    if (sleepNew.coverage < 0.95 || !(sleepNew.syncP99 <= 1.0)) failures += "잠든 폰: 소리가 빠지거나 싱크 p99 > 1ms"
+
+    println("\n[5] 재생 시작 직후 3초의 싱크 (보통 가정 Wi-Fi, 공통 지연 600ms, 여러 번)")
+    fun early(gate: Boolean, startUs: Double) = (1..20).map { s ->
+        simulate(Config(HOME, 600, SrcTs.HW, Sched.SAMPLE, Comp.EXACT, 8, seed = s, clockStartUs = startUs, gate = gate, earlyUs = 3e6))
+    }
+    // v2.10까지: 시계 동기 타이머가 최대 3초 간격이라 평균 1.5초 뒤에 시작
+    val earlyOld = early(gate = false, startUs = 1.5e6)
+    val earlyNew = early(gate = true, startUs = 0.0)
+    fun line(r: List<Result>) = "p99 중앙값 ${f2(r.map { it.syncP99 }.sorted()[r.size / 2])}ms, 가장 나쁜 실행 ${f2(r.maxOf { it.syncP99 })}ms, 함께 낸 프레임 최소 ${f1(r.minOf { it.coverage } * 100)}%"
+    println("  - v2.10까지: ${line(earlyOld)}")
+    println("  - 지금: ${line(earlyNew)}")
+    if (!(earlyNew.maxOf { it.syncP99 } <= 5.0)) failures += "재생 시작 직후 싱크 p99가 5ms를 넘는 실행이 있음"
+    if (!(earlyNew.maxOf { it.syncP99 } < earlyOld.maxOf { it.syncP99 })) failures += "재생 시작 직후가 옛 방식보다 나아지지 않음"
 
     println()
     if (failures.isEmpty()) println("판정: 통과")

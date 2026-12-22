@@ -1,9 +1,13 @@
 package app.audiobridge.audio
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.AudioTimestamp
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import app.audiobridge.net.Protocol
@@ -24,7 +28,8 @@ import kotlin.math.max
  * 시간 동기 재생: 각 패킷의 소스 타임스탬프를 시계 오프셋([offsetUsProvider],
  * PROTOCOL.md §7)으로 로컬 시각으로 바꾸고, "소스 시각 + 공통 지연 + 추가 지연"
  * 시점에 맞춰 재생한다. 여러 스피커가 같은 소스에 물리면 같은 시점에 소리가 난다.
- * 오프셋이 없으면(구버전 PC 등) 첫 패킷 도착 기준으로 잠정 오프셋을 잡는다.
+ * 시계 동기가 맞을 때까지 최대 1초는 무음으로 기다리고([OffsetGate]), 그래도 오프셋이 없으면(구버전 PC 등)
+ * 도착 기준으로 잠정 오프셋을 잡는다.
  */
 class ModeAPlayer(
     private val delayMsProvider: () -> Int,
@@ -35,6 +40,8 @@ class ModeAPlayer(
     private val gainProvider: () -> Float = { 1f },
     /** 음향 싱크 보정으로 정해진 이 기기의 추가 지연 (µs) */
     private val calibrationUsProvider: () -> Long = { 0L },
+    /** 소리가 나오는 장치가 정해지거나 바뀜 — 음향 보정값은 장치마다 다르다 (메인 스레드) */
+    private val onOutput: (key: String, label: String) -> Unit = { _, _ -> },
 ) {
     private val jitter = JitterBuffer()
     private val advisor = DelayAdvisor()
@@ -229,7 +236,7 @@ class ModeAPlayer(
         return offset
     }
 
-    /** Presentation time of the next frame written to the hardware output path. */
+    /** 다음에 쓰는 샘플이 스피커에서 나올 시각 (elapsedRealtimeNanos 시계) — 시계 변환은 [PlaybackClock] 참고 */
     private fun nextWritePresentationUs(
         track: AudioTrack,
         timestamp: AudioTimestamp,
@@ -237,12 +244,34 @@ class ModeAPlayer(
         sampleRate: Int,
     ): Long {
         if (track.getTimestamp(timestamp)) {
-            val pending = (writtenFrames - timestamp.framePosition).coerceAtLeast(0)
-            return timestamp.nanoTime / 1000 + pending * 1_000_000L / sampleRate
+            PlaybackClock.fromTimestamp(
+                timestamp.framePosition, timestamp.nanoTime / 1000, writtenFrames, sampleRate,
+                nowMonoUs = System.nanoTime() / 1000, nowBootUs = nowUs(),
+            )?.let { return it }
         }
         val played = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-        val pending = (writtenFrames - played).coerceAtLeast(0)
-        return nowUs() + pending * 1_000_000L / sampleRate
+        return PlaybackClock.fromHead(played, writtenFrames, sampleRate, nowUs())
+    }
+
+    private fun reportOutput(device: AudioDeviceInfo?) {
+        if (device == null || !running) return
+        val name = device.productName?.toString()?.take(40).orEmpty()
+        when (device.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, TYPE_BUILTIN_SPEAKER_SAFE ->
+                onOutput(CalibrationBook.SPEAKER, "폰 스피커")
+            AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_LINE_ANALOG ->
+                onOutput("wired", "유선 이어폰")
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, TYPE_BLE_HEADSET, TYPE_BLE_SPEAKER ->
+                onOutput("bt:$name", name.ifEmpty { "블루투스" })
+            else -> onOutput("other:${device.type}:$name", name.ifEmpty { "다른 출력 장치" })
+        }
+    }
+
+    private companion object {
+        // minSdk보다 뒤에 생긴 상수들
+        const val TYPE_BUILTIN_SPEAKER_SAFE = 24
+        const val TYPE_BLE_HEADSET = 26
+        const val TYPE_BLE_SPEAKER = 27
     }
 
     private fun playLoop() {
@@ -284,7 +313,11 @@ class ModeAPlayer(
             onError("소리 재생을 시작할 수 없어요: ${e.message}")
             return
         }
+        val onRouting = AudioRouting.OnRoutingChangedListener { reportOutput(it.routedDevice) }
+        val main = Handler(Looper.getMainLooper())
+        track.addOnRoutingChangedListener(onRouting, main)
         track.play()
+        main.postDelayed({ runCatching { reportOutput(track.routedDevice) } }, 300)
         val silence = ByteArray(frameBytes)
         val bytesPerFrameUnit = 2 * fmt.channels // 샘플 프레임(모든 채널) 1개의 바이트
         val frameSamples = frameBytes / bytesPerFrameUnit
@@ -294,7 +327,7 @@ class ModeAPlayer(
         var cursor = 0 // 머리 프레임에서 이미 쓰거나 건너뛴 샘플 수
         var writtenFrames = 0L // 트랙에 쓴 샘플 프레임 수
         val audioTimestamp = AudioTimestamp()
-        var fallbackOffset: Long? = null
+        val offsetGate = OffsetGate()
         var level = 0f
         var lastStats = 0L
         try {
@@ -318,9 +351,12 @@ class ModeAPlayer(
                     level = 0f
                     continue
                 }
-                val offset = offsetUsProvider() ?: run {
-                    if (fallbackOffset == null) fallbackOffset = nowUs() - head.tsUs
-                    fallbackOffset!!
+                val offset = offsetGate.resolve(offsetUsProvider(), head.tsUs, nowForDepth)
+                if (offset == null) {
+                    // 시계 동기가 맞기를 기다리는 중 — 스피커마다 다른 시각에 시작하지 않도록 무음
+                    val d = scheduler.decide(null, 0)
+                    writtenFrames += writeFully(track, silence, d.samples * bytesPerFrameUnit) / bytesPerFrameUnit
+                    continue
                 }
                 // 머리 프레임에서 다음에 쓸 샘플의 목표 재생 시각
                 val targetUs = head.tsUs + offset +
@@ -381,6 +417,7 @@ class ModeAPlayer(
                 }
             }
         } finally {
+            runCatching { track.removeOnRoutingChangedListener(onRouting) }
             runCatching { track.stop() }
             track.release()
         }

@@ -15,6 +15,7 @@ import kotlin.concurrent.thread
  * 수신(서버) 측 컨트롤 채널 (PROTOCOL.md §2) — 폰이 PC companion처럼 연결을 받는다.
  * 앱이 켜져 있는 동안 상시 대기하며, 프로토콜 처리만 담당하고 정책은 [Callbacks]로 위임한다.
  * 동시에 한 세션만 허용, 사용 중이면 새 접속을 정중히 거절한다.
+ * 같은 기기가 다시 붙는 경우(Wi-Fi가 끊겼다 돌아옴)만 옛 연결의 자리를 넘겨받는다.
  */
 class ControlServer(
     private val nameProvider: () -> String,
@@ -25,8 +26,10 @@ class ControlServer(
     interface Callbacks {
         /** 이미 다른 연결을 사용 중인가 (신규 접속 거절 기준) */
         fun isBusy(): Boolean
-        fun onPeerConnected(name: String, host: String)
-        fun onPeerClosed()
+        /** [deviceId] 상대 앱의 식별자 (옛 버전이면 null) */
+        fun onPeerConnected(name: String, host: String, deviceId: String?)
+        /** [byPeer] 상대가 직접 끊었으면 true, 뜻하지 않게 끊겼으면 false */
+        fun onPeerClosed(byPeer: Boolean)
         /** 상대의 역할 선택 원문("self"/"other"/"none") */
         fun onPeerRole(rawOutput: String)
         /** 상대가 "내(서버) 소리를 보내 달라"고 요청 — 응답은 엔진이 sendToPeer로 */
@@ -34,9 +37,13 @@ class ControlServer(
         fun onModeAStop()
         /** 상대가 보내는 소리를 이 기기에서 재생해도 되는가 (사용자 동의 일치 여부) */
         fun canPlay(): Boolean
+        /** 재생을 막 시작하려 한다 — 시계 동기를 새로, 바로 시작해야 한다 */
+        fun onPlayStarting()
         fun onPlaying(playing: Boolean)
         fun onLevel(level: Float)
         fun onError(msg: String)
+        /** 소리가 나오는 장치가 정해지거나 바뀜 (폰 스피커, 이어폰 등) */
+        fun onOutput(key: String, label: String)
 
         /** 시계 동기 응답 수신 (내가 보낸 질의의 에코) */
         fun onClkReply(t0: Long, t1: Long)
@@ -54,6 +61,8 @@ class ControlServer(
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
     @Volatile private var session: Session? = null
+    private val sessionLock = Any()
+    private val greeting = java.util.concurrent.atomic.AtomicInteger()
 
     fun start(): Boolean {
         val s = try {
@@ -70,21 +79,13 @@ class ControlServer(
                 } catch (_: Exception) {
                     return@thread
                 }
-                if (callbacks.isBusy()) {
-                    runCatching {
-                        val w = BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8))
-                        w.write(
-                            JSONObject().put("type", "error")
-                                .put("message", "상대 기기가 이미 다른 연결을 사용 중이에요").toString()
-                        )
-                        w.write("\n")
-                        w.flush()
-                        client.close()
-                    }
+                // 받을지는 인사(hello)를 보고 정한다. 인사 없이 붙어만 있는 접속은 몇 개까지만 둔다.
+                if (greeting.incrementAndGet() > MAX_GREETING) {
+                    greeting.decrementAndGet()
+                    runCatching { client.close() }
                     continue
                 }
-                session?.close()
-                session = Session(client).also { it.start() }
+                Session(client).start()
             }
         }
         return true
@@ -108,7 +109,16 @@ class ControlServer(
         session?.close()
     }
 
+    private companion object {
+        const val MAX_GREETING = 8
+        const val HELLO_TIMEOUT_MS = 5000
+    }
+
     private inner class Session(private val socket: Socket) {
+        private var greeted = false
+        @Volatile private var byPeer = false
+        @Volatile var deviceId: String? = null
+            private set
         @Volatile private var closed = false
         @Volatile private var lastPong = SystemClock.elapsedRealtime()
         @Volatile private var helloDone = false
@@ -123,7 +133,7 @@ class ControlServer(
         private fun readLoop() {
             try {
                 socket.tcpNoDelay = true
-                socket.soTimeout = 20000
+                socket.soTimeout = HELLO_TIMEOUT_MS
                 writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
                 startPing()
@@ -132,12 +142,36 @@ class ControlServer(
                     val line = reader.readLine() ?: break
                     if (line.length > 4096) break
                     val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                    if (!helloDone && obj.optString("type") != "hello") {
+                        if (obj.optString("type") == "bye") break
+                        continue
+                    }
                     handle(obj)
                 }
             } catch (_: Exception) {
                 // 연결 끊김
             }
+            endGreeting()
             close()
+        }
+
+        private fun endGreeting() {
+            if (greeted) return
+            greeted = true
+            greeting.decrementAndGet()
+        }
+
+        /** 이 연결을 쓰기로 한다. 다른 기기가 쓰는 중이면 false. */
+        private fun adopt(): Boolean {
+            val old = synchronized(sessionLock) {
+                val cur = session
+                val sameDevice = cur != null && deviceId != null && cur.deviceId == deviceId
+                if (!sameDevice && (cur != null || callbacks.isBusy())) return false
+                session = this
+                cur
+            }
+            old?.close()
+            return true
         }
 
         private fun handle(m: JSONObject) {
@@ -148,6 +182,18 @@ class ControlServer(
                         close()
                         return
                     }
+                    if (helloDone) return
+                    deviceId = m.optString("deviceId").takeIf { it.length in 8..64 }
+                    if (!adopt()) {
+                        send(
+                            JSONObject().put("type", "error").put("code", "busy")
+                                .put("message", "상대 기기가 이미 다른 연결을 사용 중이에요")
+                        )
+                        close()
+                        return
+                    }
+                    endGreeting()
+                    socket.soTimeout = 20000
                     send(
                         JSONObject().put("type", "hello").put("name", nameProvider())
                             .put("version", Protocol.VERSION).put("kind", "phone")
@@ -156,6 +202,7 @@ class ControlServer(
                     callbacks.onPeerConnected(
                         m.optString("name", "기기").take(40),
                         socket.inetAddress.hostAddress ?: "",
+                        deviceId,
                     )
                 }
                 "ping" -> send(JSONObject().put("type", "pong"))
@@ -166,7 +213,10 @@ class ControlServer(
                     } else {
                         callbacks.onClkReply(m.optLong("t0", 0), m.optLong("t1", 0))
                     }
-                "bye" -> close()
+                "bye" -> {
+                    byPeer = true
+                    close()
+                }
                 "role" -> callbacks.onPeerRole(m.optString("output", "none"))
                 "vol" -> gain = (m.optInt("gain", 100).coerceIn(0, 100)) / 100f
                 "modeA" -> when (m.optString("action")) {
@@ -210,12 +260,14 @@ class ControlServer(
             val peerHost = socket.inetAddress.hostAddress ?: return
             callbacks.onPlayDelay(m.optInt("delayMs", -1))
             player?.stop()
+            callbacks.onPlayStarting()
             val p = ModeAPlayer(
                 delayMsProvider = { callbacks.playbackDelayMs() },
                 extraDelayMsProvider = { callbacks.playbackExtraDelayMs() },
                 offsetUsProvider = { callbacks.playbackOffsetUs() },
                 onStats = { _, level, _ -> callbacks.onLevel(level) },
                 onError = { msg -> callbacks.onError(msg) },
+                onOutput = { key, label -> callbacks.onOutput(key, label) },
                 gainProvider = { gain },
                 calibrationUsProvider = { callbacks.playbackCalibrationUs() },
             )
@@ -225,6 +277,8 @@ class ControlServer(
                     JSONObject().put("type", "modeB").put("status", "error")
                         .put("message", "소리 받을 통로를 열 수 없어요")
                 )
+                player = null
+                callbacks.onPlaying(false)
                 return
             }
             player = p
@@ -313,10 +367,10 @@ class ControlServer(
             closed = true
             stopPlayer()
             runCatching { socket.close() }
-            if (session === this) {
-                session = null
-                if (helloDone) callbacks.onPeerClosed()
+            val mine = synchronized(sessionLock) {
+                (session === this).also { if (it) session = null }
             }
+            if (mine && helloDone) callbacks.onPeerClosed(byPeer)
         }
     }
 }

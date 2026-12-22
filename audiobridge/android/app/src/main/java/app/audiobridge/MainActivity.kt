@@ -50,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -62,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -137,6 +139,7 @@ fun MainScreen() {
     val cs = MaterialTheme.colorScheme
 
     val conn by BridgeState.conn.collectAsState()
+    val connectNote by BridgeState.connectNote.collectAsState()
     val peerName by BridgeState.peerName.collectAsState()
     val peerKind by BridgeState.peerKind.collectAsState()
     val myName by BridgeState.myName.collectAsState()
@@ -160,10 +163,20 @@ fun MainScreen() {
     val autoDelay by BridgeState.autoDelay.collectAsState()
     val activeDelayMs by BridgeState.activeDelayMs.collectAsState()
     val calibrationUs by BridgeState.calibrationUs.collectAsState()
+    val outputLabel by BridgeState.outputLabel.collectAsState()
+    val keepScreenOn by BridgeState.keepScreenOn.collectAsState()
     val p2pSupported by BridgeState.p2pSupported.collectAsState()
     val p2pDiscovering by BridgeState.p2pDiscovering.collectAsState()
     val p2pStatus by BridgeState.p2pStatus.collectAsState()
     val p2pPeers by BridgeState.p2pPeers.collectAsState()
+
+    // 소리가 흐르는 동안 화면을 켜 둔다 (앱이 앞에 있을 때만 적용된다)
+    val view = LocalView.current
+    val holdScreen = keepScreenOn && (listening || sending)
+    DisposableEffect(holdScreen) {
+        view.keepScreenOn = holdScreen
+        onDispose { view.keepScreenOn = false }
+    }
 
     // Wi-Fi Direct 검색 권한 (API 33+ NEARBY_WIFI_DEVICES, 이하 위치)
     val p2pPermission = if (Build.VERSION.SDK_INT >= 33)
@@ -348,8 +361,7 @@ fun MainScreen() {
                     Row(Modifier.padding(24.dp), verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
                         Spacer(Modifier.width(14.dp))
-                        Text("연결하고 있어요…", style = MaterialTheme.typography.bodyLarge)
-                        Spacer(Modifier.weight(1f))
+                        Text(connectNote ?: "연결하고 있어요…", style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                         TextButton(onClick = { BridgeEngine.disconnect() }) { Text("취소") }
                     }
                 }
@@ -499,7 +511,18 @@ fun MainScreen() {
                     }
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text("스피커 소리 맞추기 보정", style = MaterialTheme.typography.labelLarge)
+                            Text("소리가 흐르는 동안 화면 켜 두기", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                "화면이 꺼지면 소리가 끊기거나, 미디어 소리 보내기가 멈출 수 있어요",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = cs.onSurfaceVariant,
+                            )
+                        }
+                        Switch(checked = keepScreenOn, onCheckedChange = { BridgeEngine.setKeepScreenOn(it) })
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("스피커 소리 맞추기 보정" + (outputLabel?.let { " · $it" } ?: ""), style = MaterialTheme.typography.labelLarge)
                             Text(
                                 if (calibrationUs > 0) "이 기기를 +${"%.1f".format(calibrationUs / 1000.0)}ms 늦춰요"
                                 else "없음 — 여러 스피커로 보낼 때 '스피커 소리 맞추기'로 재요",
@@ -728,7 +751,7 @@ private fun ConnectedCard(
                         color = cs.onPrimaryContainer,
                     )
                     Text(
-                        if (multi) "동시에 연결됨" else if (peerKind == "pc") "PC · 연결됨" else "폰 · 연결됨",
+                        if (multi) speakers.count { !it.up }.let { if (it == 0) "동시에 연결됨" else "${it}대 다시 연결하는 중" } else if (peerKind == "pc") "PC · 연결됨" else "폰 · 연결됨",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onPrimaryContainer.copy(alpha = 0.7f),
                     )
@@ -803,7 +826,7 @@ private fun ConnectedCard(
                                 ) { BridgeEngine.setSpeakerChannel(sp.id, (sp.channel + 1) % 3) }
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    if (sp.active && sending) "재생 중" else "대기 중",
+                                    if (!sp.up) "다시 연결 중" else if (sp.active && sending) "재생 중" else "대기 중",
                                     style = MaterialTheme.typography.labelMedium,
                                     color = if (sp.active && sending) cs.primary else cs.onSurfaceVariant,
                                 )

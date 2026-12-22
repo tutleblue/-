@@ -10,7 +10,8 @@ import kotlin.math.roundToLong
  *
  * Every reply gives one offset sample whose error is at most half of its round trip,
  * so only the fastest round trips are trusted: the offset and the clock-rate drift are
- * fitted as a line through the lowest-RTT quarter of the last [WINDOW_US] of samples.
+ * fitted as a line through the lowest-RTT quarter of the last [WINDOW_US] of samples
+ * (just the single fastest one while there are only a few, so one slow reply cannot skew the start).
  * A sample that disagrees by more than [JUMP_US] while having a normal round trip means
  * the clocks really jumped (sleep/resume), so the history is dropped and re-locked.
  */
@@ -28,6 +29,11 @@ class ClockSync(private val send: (JSONObject) -> Unit) {
             val m = model ?: return null
             return (m.offsetAtT0 + (nowUs() - m.t0) * m.slope).roundToLong()
         }
+
+    /** 표본이 모여 재생에 쓸 만한 [offsetUs]. 막 시작해 표본이 적으면 null. */
+    val lockedOffsetUs: Long?
+        get() = if (locked) offsetUs else null
+    @Volatile private var locked = false
 
     fun nowUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000
 
@@ -59,10 +65,11 @@ class ClockSync(private val send: (JSONObject) -> Unit) {
         samples.addLast(Sample(t2, measured, rtt))
         while (samples.size > MAX_SAMPLES || t2 - samples.first().localUs > WINDOW_US) samples.removeFirst()
         model = fit(m?.slope ?: 0.0)
+        if (samples.size >= LOCK_SAMPLES) locked = true
     }
 
     private fun fit(previousSlope: Double): Model {
-        val best = samples.sortedBy { it.rttUs }.take(maxOf(MIN_FIT_SAMPLES, samples.size / 4))
+        val best = samples.sortedBy { it.rttUs }.take(maxOf(1, samples.size / 4))
         val n = best.size.toDouble()
         val meanT = best.sumOf { it.localUs.toDouble() } / n
         val meanO = best.sumOf { it.offsetUs } / n
@@ -81,10 +88,12 @@ class ClockSync(private val send: (JSONObject) -> Unit) {
     fun reset() {
         samples.clear()
         model = null
+        locked = false
     }
 
     companion object {
-        const val FAST_TICK_MS = 250L
+        /** 처음 [LOCK_SAMPLES]개는 빨리 모아 재생 시작 직후의 어긋남을 줄인다 */
+        const val FAST_TICK_MS = 60L
         const val TICK_MS = 250L
         private const val LOCK_SAMPLES = 8
         private const val MAX_SAMPLES = 360

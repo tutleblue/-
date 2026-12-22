@@ -11,6 +11,9 @@ public static class Config
     /** 스피커 소리 맞추기로 소스 폰이 정해 준 이 PC의 추가 지연 (µs) — 스피커 내부 처리 지연 차이를 메운다 */
     public static long CalibrationUs => Interlocked.Read(ref _calibrationUs);
 
+    /** 연결을 허용한 기기 목록 */
+    public static PairingStore Pairing { get; } = new(Path.Combine(Dir, "devices.json"));
+
     private static string SyncFile => Path.Combine(Dir, "sync.txt");
 
     public static void SaveCalibrationUs(long us)

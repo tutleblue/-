@@ -24,6 +24,11 @@ public sealed class ModeASender : IDisposable
 
     private readonly ByteRing _ring = new(Protocol.SampleRate * 4 * 2); // 2초 (48k * 4B * 2s)
     private volatile bool _running;
+    private readonly OutputDeviceWatcher _deviceWatcher = new();
+    /** 출력 장치가 바뀌었거나 담기가 멈췄다 — 송신 스레드가 새 기본 장치로 다시 연다 */
+    private volatile bool _reopen;
+    private long _nextOpenMs;
+    private bool _openFailed;
     private Thread? _sendThread;
 
     // 리샘플러 상태 (선형 보간, 청크 경계 연속성 유지)
@@ -69,20 +74,77 @@ public sealed class ModeASender : IDisposable
 
         try
         {
-            _capture = new WasapiLoopbackCapture();
+            OpenCapture();
         }
         catch (Exception e)
         {
             throw new InvalidOperationException("스피커 캡처를 열 수 없습니다: " + e.Message);
         }
-        _srcRate = _capture.WaveFormat.SampleRate;
-        _srcCh = _capture.WaveFormat.Channels;
-        _capture.DataAvailable += OnData;
         _running = true;
         _sendThread = new Thread(SendLoop) { IsBackground = true, Name = "ab-a-send", Priority = ThreadPriority.Highest };
         _sendThread.Start();
-        _capture.StartRecording();
         Console.WriteLine($"[송신] PC 소리 전송 시작 · {_phone} · {(_useTcp ? $"TCP {_tcpPort}" : "UDP")} · {_srcRate}Hz/{_srcCh}ch");
+    }
+
+    /// <summary>지금의 기본 출력 장치 소리를 담기 시작한다.</summary>
+    private void OpenCapture()
+    {
+        CloseCapture();
+        var capture = new WasapiLoopbackCapture();
+        try
+        {
+            _srcRate = capture.WaveFormat.SampleRate;
+            _srcCh = capture.WaveFormat.Channels;
+            _pos = 0;
+            _hasPrev = false;
+            capture.DataAvailable += OnData;
+            capture.RecordingStopped += OnRecordingStopped;
+            _capture = capture;
+            capture.StartRecording();
+        }
+        catch
+        {
+            CloseCapture();
+            throw;
+        }
+    }
+
+    private void OnRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (ReferenceEquals(sender, _capture)) _reopen = true;
+    }
+
+    private void CloseCapture()
+    {
+        var capture = _capture;
+        _capture = null;
+        if (capture == null) return;
+        capture.RecordingStopped -= OnRecordingStopped;
+        capture.DataAvailable -= OnData;
+        try { capture.Dispose(); } catch { }
+    }
+
+    /// <summary>장치가 바뀌었으면 다시 연다 (송신 스레드). 열리지 않으면 0.5초마다 다시 해 본다. 새로 열었으면 true.</summary>
+    private bool ReopenIfNeeded()
+    {
+        if (_deviceWatcher.TakeChanged()) _reopen = true;
+        if (!_reopen || _clock.ElapsedMilliseconds < _nextOpenMs) return false;
+        _reopen = false;
+        try
+        {
+            OpenCapture();
+            _openFailed = false;
+            Console.WriteLine($"[송신] PC 소리 전송 시작 · 출력 장치가 바뀌어 다시 담습니다 · {_srcRate}Hz/{_srcCh}ch");
+            return true;
+        }
+        catch (Exception e)
+        {
+            if (!_openFailed) Console.WriteLine("[오류] PC 소리를 담을 수 없습니다. 장치가 연결되면 다시 시작합니다: " + e.Message);
+            _openFailed = true;
+            _reopen = true;
+            _nextOpenMs = _clock.ElapsedMilliseconds + 500;
+            return false;
+        }
     }
 
     private void AcceptLoop()
@@ -176,6 +238,11 @@ public sealed class ModeASender : IDisposable
         long runSample = 0; // 끊김 없는 캡처 구간 시작부터 센 샘플 번호
         while (_running)
         {
+            if (ReopenIfNeeded())
+            {
+                timeline.Reset();
+                runSample = 0;
+            }
             if (_ring.Read(frame, frameBytes))
             {
                 long ts = timeline.FrameStartUs(runSample, frameSamples, Clock.Us);
@@ -223,10 +290,11 @@ public sealed class ModeASender : IDisposable
     public void Dispose()
     {
         _running = false;
-        try { _capture?.StopRecording(); } catch { }
-        _capture?.Dispose();
+        try { _tcpStream?.Dispose(); } catch { } // 막혀 있던 쓰기부터 푼다
+        _sendThread?.Join(1_000);
+        CloseCapture();
+        _deviceWatcher.Dispose();
         _udp?.Dispose();
-        try { _tcpStream?.Dispose(); } catch { }
         try { _tcpListener?.Stop(); } catch { }
         Console.WriteLine("[송신] 중지");
     }

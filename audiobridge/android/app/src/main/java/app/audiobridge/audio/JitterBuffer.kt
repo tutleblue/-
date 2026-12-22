@@ -45,8 +45,8 @@ class JitterBuffer {
             queue.addLast(TimedFrame(info.timestampUs, payload))
             bytes += payload.size
             received++
-            // 오버런 가드: 2초치 초과 시 오래된 것부터 폐기
-            val cap = fmt.bytesPerMs * 2000
+            // 오버런 가드: 3초치 초과 시 오래된 것부터 폐기 (공통 지연 2초 + 기기별 추가 지연·보정 0.6초보다 길게)
+            val cap = fmt.bytesPerMs * 3000
             while (bytes > cap && queue.isNotEmpty()) {
                 bytes -= queue.removeFirst().data.size
             }
