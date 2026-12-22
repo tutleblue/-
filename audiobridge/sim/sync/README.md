@@ -21,6 +21,7 @@ bash audiobridge/sim/sync/run.sh --diag     # 기기별 시계 오차·소리 �
 | `audio/SyncChirp.kt` | 스피커 소리 맞추기 시험음·검출·보정 계산 |
 | `audio/JitterBuffer.kt`, `net/Protocol.kt` | 수신 버퍼, 패킷 규약 |
 | `baseline/ClockSyncV28.kt` | 비교용 v2.8 원본 시계 동기 |
+| `baseline/ClockSyncV210.kt` | 비교용 v2.10.25 원본 시계 동기 (난수 20개 비교 `--compare=good\|home\|busy`, run.sh가 함께 돌린다) |
 
 기존 재생 판단(ModeAPlayer의 5ms 프레임 판단)은 `SyncSim.kt`의 `legacyStep`에 그대로 옮겨 비교한다.
 Windows(C#)는 같은 알고리즘을 옮긴 것이다(`windows/PlayoutScheduler.cs`·`ClockSync.cs`·`CaptureTimeline.cs`) —
