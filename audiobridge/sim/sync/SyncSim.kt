@@ -123,7 +123,8 @@ const val CAPTURE_PERIOD_US = 20_000.0      // 캡처 드라이버가 몰아서 
 
 enum class SrcTs(val label: String) { READ_DONE("read 완료 시각(현재)"), HW("하드웨어 캡처 시각"), ENVELOPE("하한선 추정") }
 enum class Sched(val label: String) { LEGACY("5ms 프레임(현재)"), SAMPLE("샘플 단위") }
-enum class Clk { V28, NEW }
+/** V210_FAST = v2.10의 계산식에 지금의 빠른 시작 간격만 더한 것 (원인을 가르는 용도) */
+enum class Clk { V28, V210, V210_FAST, NEW }
 
 /** 시계 동기 구현을 바꿔 끼우는 어댑터. 간격은 각 버전의 BridgeEngine 타이머와 같게 한다. */
 interface ClockAdapter {
@@ -158,6 +159,8 @@ class Result(
     /** 자동 모드에서 측정 구간 동안 쓴 공통 지연 (최소~최대)과 바뀐 횟수(바뀔 때마다 한 번 건너뜀) */
     val delayRange: IntRange,
     val delayChanges: Int,
+    /** 스피커끼리의 시계 추정 차이(µs) p99 — 싱크 오차 중 시계 동기 몫 */
+    val clockSpreadP99Us: Double,
 )
 
 private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: Random, nFrames: Int) {
@@ -173,6 +176,15 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
                 override val offsetUs get() = c.offsetUs
                 override val lockedOffsetUs get() = c.lockedOffsetUs
                 override fun nextTickDelayMs() = c.nextTickDelayMs()
+            }
+        }
+        Clk.V210, Clk.V210_FAST -> app.audiobridge.net.v210.ClockSync { obj -> clkSend(obj.optLong("t0", 0)) }.let { c ->
+            object : ClockAdapter {
+                private var replies = 0
+                override fun tick() = c.tick()
+                override fun onReply(t0: Long, t1: Long) { replies++; c.onReply(t0, t1) }
+                override val offsetUs get() = c.offsetUs
+                override fun nextTickDelayMs() = if (cfg.clk == Clk.V210_FAST && replies < 8) ClockSync.FAST_TICK_MS else c.nextTickDelayMs()
             }
         }
         Clk.V28 -> app.audiobridge.net.v28.ClockSync { obj -> clkSend(obj.optLong("t0", 0)) }.let { c ->
@@ -499,6 +511,8 @@ fun simulate(cfg: Config): Result {
         lateFraction = if (arrivedCount == 0) 1.0 else lateCount.toDouble() / arrivedCount,
         delayRange = rxs.first().delayLog.drop(5).let { if (it.isEmpty()) cfg.delayMs..cfg.delayMs else it.min()..it.max() },
         delayChanges = rxs.first().delayLog.zipWithNext().count { (a, b) -> a != b },
+        clockSpreadP99Us = pct((0 until rxs.minOf { it.clockErrUs.size })
+            .map { i -> rxs.maxOf { it.clockErrUs[i] } - rxs.minOf { it.clockErrUs[i] } }.sorted(), 0.99),
     )
 }
 
@@ -556,7 +570,30 @@ private fun calibrateAcoustically(rxs: List<Rx>, atSrcUs: List<List<Long>>, srcL
 fun f1(x: Double) = if (x.isNaN()) "-" else "%.1f".format(x)
 fun f2(x: Double) = if (x.isNaN()) "-" else "%.2f".format(x)
 
+/** 시계 동기를 여러 난수로 v2.10과 비교한다. 한 번의 실행은 우연에 크게 흔들려 좋고 나쁨을 가릴 수 없다. */
+fun compareClocks(net: NetProfile): Boolean {
+    val seeds = 1..20
+    println("\n[시계 동기 비교] ${net.label}, 난수 ${seeds.count()}개, 90초씩 — 값은 중앙값 / 가장 나쁜 실행")
+    val worse = mutableListOf<String>()
+    for ((label, delay) in listOf("고정 600ms" to 600, "자동 지연" to AUTO)) {
+        val medians = HashMap<Clk, Double>()
+        for (clk in listOf(Clk.V210, Clk.V210_FAST, Clk.NEW)) {
+            val r = seeds.map { simulate(Config(net, delay, SrcTs.HW, Sched.SAMPLE, Comp.EXACT, 90, seed = it, clk = clk)) }
+            val p99 = r.map { it.syncP99 }.sorted(); val clock = r.map { it.clockSpreadP99Us / 1000 }.sorted()
+            medians[clk] = p99[p99.size / 2]
+            println("  $label · $clk: 싱크 p99 ${f2(p99[p99.size / 2])} / ${f2(p99.last())}ms, 1ms 초과 ${p99.count { it > 1 }}번, 2ms 초과 ${p99.count { it > 2 }}번 · 시계 차이 p99 ${f2(clock[clock.size / 2])} / ${f2(clock.last())}ms")
+        }
+        if (medians.getValue(Clk.NEW) > medians.getValue(Clk.V210) * 1.1) worse += label
+    }
+    println(if (worse.isEmpty()) "  판정: 통과" else "  판정: 실패 — v2.10보다 10% 넘게 나쁨 (${worse.joinToString()})")
+    return worse.isEmpty()
+}
+
 fun main(args: Array<String>) {
+    args.firstOrNull { it.startsWith("--compare=") }?.let { a ->
+        val net = mapOf("good" to GOOD, "home" to HOME, "busy" to BUSY).getValue(a.substringAfter('='))
+        exitProcess(if (compareClocks(net)) 0 else 1)
+    }
     val quick = "--quick" in args
     val diag = "--diag" in args
     val longSec = if (quick) 90 else 600

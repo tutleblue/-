@@ -24,6 +24,18 @@ rm -rf "$OUT" && mkdir -p "$OUT/stubs" "$OUT/app"
 javac -nowarn -d "$OUT/stubs" $(find "$HERE/android-stubs" -name '*.java')
 "$KOTLINC" -nowarn -cp "$OUT/stubs" -d "$OUT/app" \
   "$APP/net/Protocol.kt" "$APP/net/ClockSync.kt" "$APP/audio/JitterBuffer.kt" \
-  "$APP/audio/PlayoutScheduler.kt" "$APP/audio/PlaybackClock.kt" "$APP/audio/CaptureTimeline.kt" "$APP/audio/DelayAdvisor.kt" "$APP/audio/SyncChirp.kt" "$HERE/baseline/ClockSyncV28.kt" "$HERE/SyncSim.kt" 2>&1 \
+  "$APP/audio/PlayoutScheduler.kt" "$APP/audio/PlaybackClock.kt" "$APP/audio/CaptureTimeline.kt" "$APP/audio/DelayAdvisor.kt" "$APP/audio/SyncChirp.kt" "$HERE/baseline/ClockSyncV28.kt" "$HERE/baseline/ClockSyncV210.kt" "$HERE/SyncSim.kt" 2>&1 \
   | grep -v '^warning: unable to find kotlin-stdlib' || true
-java -Dstdout.encoding=UTF-8 -Dfile.encoding=UTF-8 -cp "$OUT/stubs:$OUT/app:$KHOME/lib/kotlin-stdlib.jar" sim.sync.SyncSimKt "$@"
+sim() { java -Dstdout.encoding=UTF-8 -Dfile.encoding=UTF-8 -cp "$OUT/stubs:$OUT/app:$KHOME/lib/kotlin-stdlib.jar" sim.sync.SyncSimKt "$@"; }
+
+# 네트워크별 시계 동기 비교는 서로 무관해서 본 시뮬레이션과 동시에 돌린다.
+pids=()
+for net in good home busy; do
+  sim "--compare=$net" > "$OUT/compare-$net.log" 2>&1 &
+  pids+=($!)
+done
+failed=0
+sim "$@" || failed=1
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+cat "$OUT"/compare-*.log
+exit $failed
