@@ -21,6 +21,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 윈도우 앱을 실제로 띄워 연결 허용 절차를 확인한다 (소리 장치가 없는 가상 PC라 소리는 확인하지 못한다)
+  windows-smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet build audiobridge/windows/AudioBridgeWin.csproj -c Release -o smoke-app
+      - name: 연결 허용 절차 (실제 앱 + 가짜 폰)
+        shell: pwsh
+        run: ./audiobridge/sim/windows/smoke.ps1 -Exe "$PWD/smoke-app/AudioBridgeWin.exe" -Out smoke-result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-smoke
+          path: smoke-result
+
   build:
     runs-on: ubuntu-latest
     steps:
