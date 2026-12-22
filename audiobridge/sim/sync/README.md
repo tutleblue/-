@@ -23,6 +23,8 @@ bash audiobridge/sim/sync/run.sh --diag     # 기기별 시계 오차·소리 �
 | `baseline/ClockSyncV28.kt` | 비교용 v2.8 원본 시계 동기 |
 | `baseline/ClockSyncV210.kt` | 비교용 v2.10.25 원본 시계 동기 (난수 20개 비교 `--compare=good\|home\|busy`, run.sh가 함께 돌린다) |
 
+`--compare=switch`는 공통 지연이 바뀌는 동안 스피커끼리 어긋나는 시간을 옛 방식, 하나만 고친 방식 둘, 지금 방식으로 비교한다.
+
 기존 재생 판단(ModeAPlayer의 5ms 프레임 판단)은 `SyncSim.kt`의 `legacyStep`에 그대로 옮겨 비교한다.
 Windows(C#)는 같은 알고리즘을 옮긴 것이다(`windows/PlayoutScheduler.cs`·`ClockSync.cs`·`CaptureTimeline.cs`) —
 Kotlin 판을 바꾸면 C# 판도 똑같이 바꿔야 한다.
