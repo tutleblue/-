@@ -32,7 +32,8 @@ import kotlin.math.max
  * 도착 기준으로 잠정 오프셋을 잡는다.
  */
 class ModeAPlayer(
-    private val delayMsProvider: () -> Int,
+    /** 소스 시각(µs)에 녹음된 소리에 쓸 공통 지연 — 바뀌는 시각을 모든 스피커가 함께 쓴다 ([DelaySchedule]) */
+    private val delayMsProvider: (sourceUs: Long) -> Int,
     private val extraDelayMsProvider: () -> Int,
     private val offsetUsProvider: () -> Long?,
     private val onStats: (lossPct: Double, level: Float, bufferedMs: Int) -> Unit,
@@ -324,6 +325,8 @@ class ModeAPlayer(
         // 한 프레임 + 반복 샘플(최대 2개)을 담을 작업 버퍼
         val chunk = ByteArray(frameBytes + 2 * bytesPerFrameUnit)
         val scheduler = PlayoutScheduler(fmt.sampleRate, frameSamples)
+        val fader = SwitchFader(fmt.channels, fmt.sampleRate)
+        var appliedDelayMs = -1
         var cursor = 0 // 머리 프레임에서 이미 쓰거나 건너뛴 샘플 수
         var writtenFrames = 0L // 트랙에 쓴 샘플 프레임 수
         val audioTimestamp = AudioTimestamp()
@@ -358,9 +361,17 @@ class ModeAPlayer(
                     writtenFrames += writeFully(track, silence, d.samples * bytesPerFrameUnit) / bytesPerFrameUnit
                     continue
                 }
+                val delayMs = Protocol.normalizePlayoutDelayMs(delayMsProvider(head.tsUs))
+                if (delayMs != appliedDelayMs) {
+                    if (appliedDelayMs >= 0) {
+                        scheduler.step((delayMs - appliedDelayMs) * 1000L)
+                        fader.startIn()
+                    }
+                    appliedDelayMs = delayMs
+                }
                 // 머리 프레임에서 다음에 쓸 샘플의 목표 재생 시각
                 val targetUs = head.tsUs + offset +
-                    Protocol.normalizePlayoutDelayMs(delayMsProvider()) * 1000L +
+                    delayMs * 1000L +
                     extraDelayMsProvider().coerceIn(0, Protocol.MAX_EXTRA_DELAY_MS) * 1000L +
                     calibrationUsProvider().coerceIn(0L, Protocol.MAX_CALIBRATION_US) +
                     cursor * 1_000_000L / fmt.sampleRate
@@ -395,6 +406,9 @@ class ModeAPlayer(
                             }
                         }
                         applyGain(chunk, length, gainProvider())
+                        val nextTsUs = frame.tsUs + headSamples * 1_000_000L / fmt.sampleRate
+                        fader.apply(chunk, length,
+                            fadeOut = Protocol.normalizePlayoutDelayMs(delayMsProvider(nextTsUs)) != delayMs)
                         if (syncTones.isNotEmpty()) {
                             injectSyncTones(chunk, length, frame.tsUs + from / bytesPerFrameUnit * 1_000_000L / fmt.sampleRate, fmt)
                         }

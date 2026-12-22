@@ -47,12 +47,15 @@ class ControlServer(
 
         /** 시계 동기 응답 수신 (내가 보낸 질의의 에코) */
         fun onClkReply(t0: Long, t1: Long)
-        /** 공통 지연 지시값(ms, 없으면 -1) — modeB start와, 소스가 자동으로 바꿀 때("delay") 호출됨 */
-        fun onPlayDelay(delayMs: Int)
+        /**
+         * 공통 지연 지시값(ms, 없으면 -1) — modeB start와, 소스가 바꿀 때("delay") 호출됨.
+         * [atSourceUs]: 이 소스 시각에 녹음된 소리부터 쓴다. null이면 바로.
+         */
+        fun onPlayDelay(delayMs: Int, atSourceUs: Long?)
         /** 스피커 소리 맞추기로 소스가 정해 준 이 기기의 음향 보정값 */
         fun onSyncCalibration(us: Long)
         /** 재생 스케줄용 파라미터 제공 */
-        fun playbackDelayMs(): Int
+        fun playbackDelayMs(sourceUs: Long): Int
         fun playbackExtraDelayMs(): Int
         fun playbackCalibrationUs(): Long
         fun playbackOffsetUs(): Long?
@@ -230,7 +233,7 @@ class ControlServer(
                     }
                 }
                 "modeB" -> handleModeB(m)
-                "delay" -> callbacks.onPlayDelay(m.optInt("ms", -1))
+                "delay" -> callbacks.onPlayDelay(m.optInt("ms", -1), m.optLong("at", 0L).takeIf { it > 0 })
                 "sync" -> handleSync(m)
             }
         }
@@ -258,11 +261,11 @@ class ControlServer(
             }
             val tcp = m.optString("transport", "udp") == "tcp"
             val peerHost = socket.inetAddress.hostAddress ?: return
-            callbacks.onPlayDelay(m.optInt("delayMs", -1))
+            callbacks.onPlayDelay(m.optInt("delayMs", -1), null)
             player?.stop()
             callbacks.onPlayStarting()
             val p = ModeAPlayer(
-                delayMsProvider = { callbacks.playbackDelayMs() },
+                delayMsProvider = { sourceUs -> callbacks.playbackDelayMs(sourceUs) },
                 extraDelayMsProvider = { callbacks.playbackExtraDelayMs() },
                 offsetUsProvider = { callbacks.playbackOffsetUs() },
                 onStats = { _, level, _ -> callbacks.onLevel(level) },

@@ -22,6 +22,7 @@ KHOME="$(cd "$(dirname "$KOTLINC")/.." && pwd)"
 rm -rf "$OUT" && mkdir -p "$OUT"
 "$KOTLINC" -nowarn -d "$OUT" \
   "$APP/net/Protocol.kt" "$APP/net/LinkPolicy.kt" "$APP/net/TcpAudioPipe.kt" "$APP/net/Pairing.kt" \
-  "$APP/audio/PlaybackClock.kt" "$APP/audio/CalibrationBook.kt" "$APP/audio/DelayAdvisor.kt" "$HERE/LogicTest.kt" 2>&1 \
+  "$APP/audio/PlaybackClock.kt" "$APP/audio/CalibrationBook.kt" "$APP/audio/DelayAdvisor.kt" \
+  "$APP/audio/DelaySchedule.kt" "$APP/audio/PlayoutScheduler.kt" "$APP/audio/SyncChirp.kt" "$HERE/LogicTest.kt" 2>&1 \
   | grep -v '^warning: unable to find kotlin-stdlib' || true
 java -Dstdout.encoding=UTF-8 -Dfile.encoding=UTF-8 -cp "$OUT:$KHOME/lib/kotlin-stdlib.jar" sim.logic.LogicTestKt

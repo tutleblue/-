@@ -322,7 +322,8 @@ public sealed class ControlServer
                     HandleModeB(message);
                     break;
                 case "delay":
-                    _playerB?.SetDelayMs(GetInt(message, "ms", Protocol.DefaultPlayoutDelayMs));
+                    _playerB?.SetDelayMs(GetInt(message, "ms", Protocol.DefaultPlayoutDelayMs),
+                        GetLong(message, "at", 0) is > 0 and var at ? at : null);
                     break;
                 case "sync":
                     HandleSync(message);

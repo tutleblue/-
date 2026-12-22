@@ -13,6 +13,7 @@ import android.os.Looper
 import android.os.SystemClock
 import app.audiobridge.audio.CaptureSource
 import app.audiobridge.audio.DelayCoordinator
+import app.audiobridge.audio.DelaySchedule
 import app.audiobridge.audio.ModeAPlayer
 import app.audiobridge.audio.ModeBSender
 import app.audiobridge.audio.CalibrationBook
@@ -85,7 +86,8 @@ object BridgeEngine {
     private var server: ControlServer? = null
     private var discoveryResponder: DiscoveryResponder? = null
     private val serverClock = ClockSync({ obj -> server?.sendToPeer(obj) })
-    @Volatile private var serverPlayDelayMs = -1
+    /** 스피커 역할일 때 소스가 지시한 공통 지연. 지시가 없으면 null */
+    @Volatile private var serverPlayDelay: DelaySchedule? = null
     /** 스피커로 재생을 막 시작해 listening이 아직 안 켜진 순간 */
     @Volatile private var serverPlayStarting = false
 
@@ -232,7 +234,13 @@ object BridgeEngine {
         val normalized = Protocol.normalizePlayoutDelayMs(ms)
         BridgeState.bufferMs.value = normalized
         prefs().edit().putInt("playoutDelayMs", normalized).apply()
-        if (!BridgeState.autoDelay.value) applyCommonDelay(normalized)
+        // 슬라이더를 끄는 동안 값마다 소리가 끊기지 않게, 멈춘 뒤 한 번만 알린다
+        main.removeCallbacks(sendManualDelay)
+        main.postDelayed(sendManualDelay, 200)
+    }
+
+    private val sendManualDelay = Runnable {
+        if (!BridgeState.autoDelay.value) applyCommonDelay(BridgeState.bufferMs.value)
     }
 
     fun setAutoDelay(on: Boolean) {
@@ -268,10 +276,14 @@ object BridgeEngine {
     private fun listenDelayMs(): Int =
         if (BridgeState.autoDelay.value) localDelay.currentMs else BridgeState.bufferMs.value
 
-    /** 공통 지연이 바뀌면 표시를 갱신하고, 내가 소스면 소리를 받는 스피커들에 알린다. */
+    /**
+     * 공통 지연이 바뀌면 표시를 갱신하고, 내가 소스면 소리를 받는 스피커들에 알린다.
+     * 조금 뒤의 시각을 함께 보내 모든 스피커가 같은 소리에서 바꾸게 한다 — 받는 대로 바꾸면 그동안 서로 어긋난다.
+     */
     private fun applyCommonDelay(ms: Int) {
         BridgeState.activeDelayMs.value = if (player != null) listenDelayMs() else ms
         val msg = JSONObject().put("type", "delay").put("ms", ms)
+            .put("at", SystemClock.elapsedRealtimeNanos() / 1000 + DelaySchedule.LEAD_US)
         mainLinks().filter { it.route.requested }.forEach { it.client?.send(msg) }
     }
 
@@ -377,7 +389,7 @@ object BridgeEngine {
                 }
                 serverPeerId = deviceId
                 serverClock.reset()
-                serverPlayDelayMs = -1
+                serverPlayDelay = null
                 BridgeState.conn.value = ConnState.CONNECTED
                 BridgeState.isServerSession.value = true
                 BridgeState.peerName.value = name
@@ -445,9 +457,9 @@ object BridgeEngine {
             serverClock.onReply(t0, t1)
         }
 
-        override fun onPlayDelay(delayMs: Int) {
+        override fun onPlayDelay(delayMs: Int, atSourceUs: Long?) {
             if (delayMs <= 0) return
-            serverPlayDelayMs = delayMs
+            serverPlayDelay?.change(delayMs, atSourceUs) ?: run { serverPlayDelay = DelaySchedule(delayMs) }
             BridgeState.activeDelayMs.value = Protocol.normalizePlayoutDelayMs(delayMs)
         }
 
@@ -458,8 +470,8 @@ object BridgeEngine {
             }
         }
 
-        override fun playbackDelayMs(): Int =
-            if (serverPlayDelayMs > 0) serverPlayDelayMs else BridgeState.bufferMs.value
+        override fun playbackDelayMs(sourceUs: Long): Int =
+            serverPlayDelay?.at(sourceUs) ?: BridgeState.bufferMs.value
 
         override fun playbackExtraDelayMs(): Int = BridgeState.extraDelayMs.value
 

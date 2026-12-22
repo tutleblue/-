@@ -18,7 +18,7 @@ public sealed class ModeBPlayer : IDisposable
 
     private readonly IPAddress _phone;
     private readonly bool _useTcp;
-    private volatile int _delayMs;
+    private readonly DelaySchedule _delays;
     private readonly DelayAdvisor _advisor = new();
     /** 스피커 소리 맞추기 시험음을 낼 소스 시각들 (µs) */
     private readonly System.Collections.Concurrent.ConcurrentQueue<long> _syncTones = new();
@@ -53,7 +53,7 @@ public sealed class ModeBPlayer : IDisposable
     public void SetGain(int percent) => _gain = Math.Clamp(percent, 0, 100) / 100f;
 
     /** 소스가 자동으로 정한 공통 지연 ("delay" 메시지) */
-    public void SetDelayMs(int ms) => _delayMs = Protocol.NormalizePlayoutDelayMs(ms);
+    public void SetDelayMs(int ms, long? atSourceUs) => _delays.Set(Protocol.NormalizePlayoutDelayMs(ms), atSourceUs);
 
     /** 끊김 없이 쓸 수 있는 최소 공통 지연(ms) — 소스에 "need"로 보고한다 */
     public int? NeedMs() => _advisor.NeedMs(Clock.Us);
@@ -71,7 +71,7 @@ public sealed class ModeBPlayer : IDisposable
         _phone = phone;
         Port = port;
         _useTcp = useTcp;
-        _delayMs = Protocol.NormalizePlayoutDelayMs(delayMs);
+        _delays = new DelaySchedule(Protocol.NormalizePlayoutDelayMs(delayMs));
         _offsetUsProvider = offsetUsProvider;
     }
 
@@ -104,7 +104,7 @@ public sealed class ModeBPlayer : IDisposable
             _running = true;
             new Thread(UdpLoop) { IsBackground = true, Name = "ab-b-rx" }.Start();
         }
-        Console.WriteLine($"[수신] 휴대폰 오디오 대기 중 · {(_useTcp ? "TCP" : "UDP")} {Port} · 목표 지연 {_delayMs}ms");
+        Console.WriteLine($"[수신] 휴대폰 오디오 대기 중 · {(_useTcp ? "TCP" : "UDP")} {Port} · 목표 지연 {_delays.At(long.MinValue)}ms");
     }
 
     private void UdpLoop()
@@ -328,6 +328,8 @@ public sealed class ModeBPlayer : IDisposable
         // 한 프레임 + 반복 샘플(최대 2개)을 담을 작업 버퍼
         var chunk = new byte[frameBytes + 2 * bytesPerSampleFrame];
         var scheduler = new PlayoutScheduler(format.SampleRate, frameSamples);
+        var fader = new SwitchFader(format.Channels, format.SampleRate);
+        int appliedDelayMs = -1;
         int cursor = 0; // 머리 프레임에서 이미 쓰거나 건너뛴 샘플 수
 
         while (_running && !_reopen && !_deviceWatcher.Changed)
@@ -358,8 +360,18 @@ public sealed class ModeBPlayer : IDisposable
                 else Thread.Sleep(1);
                 continue;
             }
+            int delayMs = _delays.At(head.TimestampUs);
+            if (delayMs != appliedDelayMs)
+            {
+                if (appliedDelayMs >= 0)
+                {
+                    scheduler.Step((delayMs - appliedDelayMs) * 1_000L);
+                    fader.StartIn();
+                }
+                appliedDelayMs = delayMs;
+            }
             // 머리 프레임에서 다음에 쓸 샘플의 목표 재생 시각 vs 지금 쓰면 실제로 나올 시각
-            long targetUs = head.TimestampUs + offset + _delayMs * 1_000L + Config.CalibrationUs +
+            long targetUs = head.TimestampUs + offset + delayMs * 1_000L + Config.CalibrationUs +
                 cursor * 1_000_000L / format.SampleRate;
             long nextWritePlaysAtUs = Clock.Us + PendingDeviceUs(format);
             _advisor.OnOutputDepth(Clock.Us, OutputLatencyUs);
@@ -397,6 +409,8 @@ public sealed class ModeBPlayer : IDisposable
                         Buffer.BlockCopy(chunk, length - bytesPerSampleFrame, chunk, length, bytesPerSampleFrame);
                         length += bytesPerSampleFrame;
                     }
+                    long nextTimestampUs = frame.TimestampUs + headSamples * 1_000_000L / format.SampleRate;
+                    fader.Apply(chunk, length, fadeOut: _delays.At(nextTimestampUs) != delayMs);
                     if (!_syncTones.IsEmpty)
                         InjectSyncTones(chunk, length, frame.TimestampUs + from / bytesPerSampleFrame * 1_000_000L / format.SampleRate, format);
                     WriteToDeviceQueue(chunk, length);

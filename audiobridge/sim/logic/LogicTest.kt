@@ -2,8 +2,12 @@ package sim.logic
 
 import app.audiobridge.audio.CalibrationBook
 import app.audiobridge.audio.DelayCoordinator
+import app.audiobridge.audio.DelaySchedule
 import app.audiobridge.audio.OffsetGate
 import app.audiobridge.audio.PlaybackClock
+import app.audiobridge.audio.PlayoutScheduler
+import app.audiobridge.audio.SwitchFader
+import app.audiobridge.audio.SyncCalibration
 import app.audiobridge.net.Pairing
 import app.audiobridge.net.ReconnectPolicy
 import app.audiobridge.net.ReconnectPolicy.Next
@@ -41,9 +45,48 @@ fun main() {
     pairing()
     calibration()
     delays()
+    delaySwitch()
     tcpPipe()
     println(if (failed == 0) "전체 통과" else "실패 ${failed}개")
     exitProcess(if (failed == 0) 0 else 1)
+}
+
+/** sim/pairing/Program.cs의 "지연 바꾸기"와 같은 시험 — 두 판이 같은 결과를 내야 한다 */
+private fun delaySwitch() {
+    println("[지연 바꾸기]")
+    val s = DelaySchedule(200)
+    s.change(210, 1_000_000)
+    check("정한 시각 전 소리는 옛 지연, 그 시각부터 새 지연", s.at(999_999) == 200 && s.at(1_000_000) == 210)
+    s.change(230, 2_000_000)
+    check("이어진 변경도 차례로", s.at(999_999) == 200 && s.at(1_999_999) == 210 && s.at(2_000_000) == 230)
+    s.change(180, 1_500_000)
+    check("더 이른 시각의 새 지시가 뒤의 옛 지시를 없앤다", s.at(1_499_999) == 210 && s.at(9_000_000) == 180)
+    s.change(150, null)
+    check("시각이 없으면 바로 (옛 소스)", s.at(0) == 150 && s.at(9_000_000) == 150)
+    repeat(100) { s.change(300 + it, 10_000_000L + it) }
+    check("변경이 많이 쌓여도 마지막 값이 맞다", s.at(20_000_000) == 399)
+    check("시험음보다 먼저 적용된다", DelaySchedule.LEAD_US <= SyncCalibration.LEAD_US)
+
+    fun locked() = PlayoutScheduler(48000, 240).also { it.decide(0, 240) }
+    fun run(p: PlayoutScheduler, errUs: Long) = generateSequence { p.decide(errUs, 240) }.takeWhile { it.kind != PlayoutScheduler.Kind.PLAY }
+        .take(100).map { it.kind to it.samples }.toList()
+    val silence = PlayoutScheduler.Kind.SILENCE; val skip = PlayoutScheduler.Kind.SKIP
+    check("10ms 늦추면 잡음과 상관없이 정확히 480샘플 무음",
+        listOf(-9_500L, -10_000L, -10_500L).all { e -> locked().let { it.step(10_000); it.decide(e, 240).samples + it.decide(e + 5_000, 240).samples == 480 && it.decide(0, 240).kind == PlayoutScheduler.Kind.PLAY } })
+    check("7ms 당기면 정확히 336샘플 건너뜀", locked().let { it.step(-7_000); run(it, 0) } == listOf(skip to 240, skip to 96))
+    check("늦췄다 바로 당기면 서로 지운다", locked().let { it.step(10_000); it.step(-10_000); run(it, 0) }.isEmpty())
+    check("맞추기 전에는 맞추면서 반영한다", PlayoutScheduler(48000, 240).let { it.step(10_000); it.decide(-2_000, 240).let { d -> d.kind == silence && d.samples == 96 } })
+
+    fun pcm(n: Int) = ByteArray(n * 4) { if (it % 2 == 0) 0x10 else 0x27 } // 10,000
+    fun at(b: ByteArray, j: Int) = (b[j * 4].toInt() and 0xFF) or (b[j * 4 + 1].toInt() shl 8)
+    val fader = SwitchFader(2, 48000)
+    val out = pcm(240).also { fader.apply(it, it.size, fadeOut = true) }
+    check("끊기기 전 3ms를 줄여 0으로 끝낸다", at(out, 95) == 10_000 && at(out, 168) in 4_800..5_200 && at(out, 239) == 0)
+    fader.startIn()
+    val a = pcm(100).also { fader.apply(it, it.size, fadeOut = false) }; val b = pcm(100).also { fader.apply(it, it.size, fadeOut = false) }
+    check("끊긴 뒤 3ms는 조각이 나뉘어도 이어서 키운다", at(a, 0) == 0 && at(a, 72) in 4_800..5_200 && at(b, 0) in 6_800..7_100 && at(b, 50) == 10_000)
+    val plain = pcm(240).also { fader.apply(it, it.size, fadeOut = false) }
+    check("평소에는 건드리지 않는다", plain.contentEquals(pcm(240)))
 }
 
 private fun clock() {

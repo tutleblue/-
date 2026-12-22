@@ -1,6 +1,7 @@
 using AudioBridge.Win;
 
-// PC 연결 허용 로직 시험 — 실제 windows/Pairing.cs를 그대로 컴파일한다. 실행: dotnet run --project audiobridge/sim/pairing
+// 화면과 소리 장치가 필요 없는 윈도우 코드의 시험 — 연결 허용(Pairing.cs)과 지연 바꾸기(DelaySchedule.cs, PlayoutScheduler.cs).
+// 실행: dotnet run --project audiobridge/sim/pairing
 int failed = 0;
 void Check(string name, bool ok)
 {
@@ -44,5 +45,47 @@ finally
 {
     if (Directory.Exists(dir)) Directory.Delete(dir, true);
 }
+
+// sim/logic/LogicTest.kt의 "지연 바꾸기"와 같은 시험 — 두 판이 같은 결과를 내야 한다
+Console.WriteLine("[지연 바꾸기]");
+var s = new DelaySchedule(200);
+s.Set(210, 1_000_000);
+Check("정한 시각 전 소리는 옛 지연, 그 시각부터 새 지연", s.At(999_999) == 200 && s.At(1_000_000) == 210);
+s.Set(230, 2_000_000);
+Check("이어진 변경도 차례로", s.At(999_999) == 200 && s.At(1_999_999) == 210 && s.At(2_000_000) == 230);
+s.Set(180, 1_500_000);
+Check("더 이른 시각의 새 지시가 뒤의 옛 지시를 없앤다", s.At(1_499_999) == 210 && s.At(9_000_000) == 180);
+s.Set(150, null);
+Check("시각이 없으면 바로 (옛 소스)", s.At(0) == 150 && s.At(9_000_000) == 150);
+for (int i = 0; i < 100; i++) s.Set(300 + i, 10_000_000L + i);
+Check("변경이 많이 쌓여도 마지막 값이 맞다", s.At(20_000_000) == 399);
+
+PlayoutScheduler LockedScheduler() { var p = new PlayoutScheduler(48000, 240); p.Decide(0, 240); return p; }
+Check("10ms 늦추면 잡음과 상관없이 정확히 480샘플 무음", new long[] { -9_500, -10_000, -10_500 }.All(e =>
+{
+    var p = LockedScheduler();
+    p.Step(10_000);
+    return p.Decide(e, 240).Samples + p.Decide(e + 5_000, 240).Samples == 480 && p.Decide(0, 240).Kind == PlayoutScheduler.Kind.Play;
+}));
+var skipping = LockedScheduler();
+skipping.Step(-7_000);
+Check("7ms 당기면 정확히 336샘플 건너뜀", skipping.Decide(0, 240) == new PlayoutScheduler.Decision(PlayoutScheduler.Kind.Skip, 240) &&
+    skipping.Decide(0, 240) == new PlayoutScheduler.Decision(PlayoutScheduler.Kind.Skip, 96) && skipping.Decide(0, 240).Kind == PlayoutScheduler.Kind.Play);
+var fresh = new PlayoutScheduler(48000, 240);
+fresh.Step(10_000);
+Check("맞추기 전에는 맞추면서 반영한다", fresh.Decide(-2_000, 240) == new PlayoutScheduler.Decision(PlayoutScheduler.Kind.Silence, 96));
+
+byte[] Pcm(int n) => Enumerable.Range(0, n * 4).Select(i => (byte)(i % 2 == 0 ? 0x10 : 0x27)).ToArray(); // 10,000
+int Sample(byte[] b, int j) => (short)(b[j * 4] | b[j * 4 + 1] << 8);
+var fader = new SwitchFader(2, 48000);
+var fadedOut = Pcm(240);
+fader.Apply(fadedOut, fadedOut.Length, true);
+Check("끊기기 전 3ms를 줄여 0으로 끝낸다", Sample(fadedOut, 95) == 10_000 && Sample(fadedOut, 168) is >= 4_800 and <= 5_200 && Sample(fadedOut, 239) == 0);
+fader.StartIn();
+var first = Pcm(100); fader.Apply(first, first.Length, false);
+var second = Pcm(100); fader.Apply(second, second.Length, false);
+Check("끊긴 뒤 3ms는 조각이 나뉘어도 이어서 키운다", Sample(first, 0) == 0 && Sample(first, 72) is >= 4_800 and <= 5_200 &&
+    Sample(second, 0) is >= 6_800 and <= 7_100 && Sample(second, 50) == 10_000);
+
 Console.WriteLine(failed == 0 ? "전체 통과" : $"실패 {failed}개");
 return failed == 0 ? 0 : 1;

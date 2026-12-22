@@ -4,6 +4,7 @@ import android.os.SystemClock
 import app.audiobridge.audio.CaptureTimeline
 import app.audiobridge.audio.DelayAdvisor
 import app.audiobridge.audio.DelayCoordinator
+import app.audiobridge.audio.DelaySchedule
 import app.audiobridge.audio.JitterBuffer
 import app.audiobridge.audio.OffsetGate
 import app.audiobridge.audio.PlaybackClock
@@ -138,6 +139,17 @@ const val AUTO = -1
 /** 스피커 내부(DSP) 지연 차이 보정: 없음 / 앱의 '추가 지연'(1ms 단위) / 정밀(µs, 안다고 가정) / 음향 보정으로 잰 값 */
 enum class Comp { NONE, MS, EXACT, MEASURED }
 
+/**
+ * 공통 지연을 바꾸는 방법. [sameSound]: 정한 소스 시각의 소리부터 함께 바꾼다(아니면 메시지를 받는 대로),
+ * [exactStep]: 바뀐 만큼만 정확히 옮긴다(아니면 오차를 재서 따라간다)
+ */
+enum class Switch(val label: String, val sameSound: Boolean, val exactStep: Boolean) {
+    OLD("v2.10까지 (받는 대로, 재서 따라감)", false, false),
+    TIME_ONLY("  시점만 맞춤", true, false),
+    STEP_ONLY("  옮기는 방법만 고침", false, true),
+    NEW("지금 (둘 다)", true, true),
+}
+
 class Config(
     val net: NetProfile, val delayMs: Int, val srcTs: SrcTs, val sched: Sched,
     val comp: Comp, val seconds: Int, val seed: Int = 7, val diag: Boolean = false, val clk: Clk = Clk.NEW,
@@ -149,6 +161,9 @@ class Config(
     val gate: Boolean = true,
     /** 재생 시작 직후 이만큼(µs)만 잰다 */
     val earlyUs: Double? = null,
+    val switch: Switch = Switch.NEW,
+    /** 정해 둔 때에 공통 지연을 바꾼다: 스트림 시작 뒤 초 → ms */
+    val delayScript: List<Pair<Double, Int>> = emptyList(),
 )
 
 class Result(
@@ -161,7 +176,11 @@ class Result(
     val delayChanges: Int,
     /** 스피커끼리의 시계 추정 차이(µs) p99 — 싱크 오차 중 시계 동기 몫 */
     val clockSpreadP99Us: Double,
+    /** 스피커끼리 [MISALIGNED_US]보다 크게 어긋난 채 소리 낸 시간 (ms) */
+    val misalignedMs: Double,
 )
+
+const val MISALIGNED_US = 3_000.0
 
 private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: Random, nFrames: Int) {
     val offUs = seedRng.nextDouble(1e9, 9e9)            // 기기마다 제각각인 부팅 후 경과 시간
@@ -208,6 +227,14 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
     var fallbackOffset: Long? = null
     var extraUs = 0.0
     var delayMs = if (cfg.delayMs == AUTO) app.audiobridge.net.Protocol.AUTO_START_DELAY_MS else cfg.delayMs
+        private set
+    private val delays = DelaySchedule(delayMs)
+    private var appliedDelayMs = delayMs
+    /** 소스의 "delay" 메시지를 받았다 */
+    fun onDelay(ms: Int, atSourceUs: Long) {
+        delayMs = ms
+        delays.change(ms, if (cfg.switch.sameSound) atSourceUs else null)
+    }
     val advisor = DelayAdvisor()
     val toneQueue = ArrayDeque<Long>()
     val toneEmissions = ArrayList<Double>()
@@ -301,7 +328,12 @@ private class Rx(val spec: DeviceSpec, val cfg: Config, val sim: Sim, seedRng: R
         val offset = if (!cfg.gate) offsetFor(head.tsUs, t)
             else gate.resolve(onThisDevice { clock.lockedOffsetUs }, head.tsUs, local(t).toLong())
         if (offset == null) return write(t, sched.decide(null, 0).samples, -1, 0)
-        val target = head.tsUs + offset + delayMs * 1000L + extraUs.roundToLong() +
+        val delay = delays.at(head.tsUs)
+        if (delay != appliedDelayMs) {
+            if (cfg.switch.exactStep) sched.step((delay - appliedDelayMs) * 1000L)
+            appliedDelayMs = delay
+        }
+        val target = head.tsUs + offset + delay * 1000L + extraUs.roundToLong() +
             (cursor * US_PER_SAMPLE).roundToLong()
         val d = sched.decide(presentLocalUs(t) - target, FRAME - cursor)
         val k = frameOf(head.data)
@@ -430,20 +462,37 @@ fun simulate(cfg: Config): Result {
         sim.at(streamStart + (j + 2) * framesPerPeriod * FRAME / adcRate) { period(j + 1) }
     }
     sim.at(streamStart) { period(0) }
+    // 제어 메시지는 TCP로 간다: 잃어버리면 다시 보내고(200ms 뒤부터 두 배씩) 순서를 지킨다
+    class Control(private val link: Link) {
+        private var last = 0.0
+        fun send(onArrive: () -> Unit) {
+            var t = sim.now; var wait = 200_000.0
+            while (true) {
+                val at = link.deliver(t)
+                if (at != null) { last = max(at, last + 1); break }
+                t += wait; wait *= 2
+            }
+            sim.at(last) { onArrive() }
+        }
+    }
+    fun tellDelay(ctl: List<Control>, ms: Int) {
+        val at = srcLocal(sim.now).toLong() + DelaySchedule.LEAD_US
+        for ((j, r) in rxs.withIndex()) ctl[j].send { r.onDelay(ms, at) }
+    }
+    if (cfg.delayScript.isNotEmpty()) {
+        val ctl = rxs.map { Control(Link(cfg.net, Random(rng.nextInt()))) }
+        for ((sec, ms) in cfg.delayScript) sim.at(streamStart + sec * 1e6) { tellDelay(ctl, ms) }
+    }
     // 자동 공통 지연: 수신기가 2초마다 필요 지연을 보고 → 송신기가 최댓값으로 정해 모두에게 알림 (메시지도 Wi-Fi를 탄다)
     if (cfg.delayMs == AUTO) {
         val coordinator = DelayCoordinator()
-        val ctlUp = rxs.map { Link(cfg.net, Random(rng.nextInt())) }
-        val ctlDown = rxs.map { Link(cfg.net, Random(rng.nextInt())) }
+        val ctlUp = rxs.map { Control(Link(cfg.net, Random(rng.nextInt()))) }
+        val ctlDown = rxs.map { Control(Link(cfg.net, Random(rng.nextInt()))) }
         fun report() {
             for ((i, rx) in rxs.withIndex()) {
                 val need = rx.advisor.needMs(rx.local(sim.now).toLong()) ?: continue
-                ctlUp[i].deliver(sim.now)?.let { atSrc ->
-                    sim.at(atSrc) {
-                        coordinator.report(i, need, (srcLocal(sim.now) / 1000).toLong())?.let { d ->
-                            for ((j, r) in rxs.withIndex()) ctlDown[j].deliver(sim.now)?.let { back -> sim.at(back) { r.delayMs = d } }
-                        }
-                    }
+                ctlUp[i].send {
+                    coordinator.report(i, need, (srcLocal(sim.now) / 1000).toLong())?.let { d -> tellDelay(ctlDown, d) }
                 }
             }
             for (rx in rxs) rx.delayLog += rx.delayMs
@@ -513,6 +562,7 @@ fun simulate(cfg: Config): Result {
         delayChanges = rxs.first().delayLog.zipWithNext().count { (a, b) -> a != b },
         clockSpreadP99Us = pct((0 until rxs.minOf { it.clockErrUs.size })
             .map { i -> rxs.maxOf { it.clockErrUs[i] } - rxs.minOf { it.clockErrUs[i] } }.sorted(), 0.99),
+        misalignedMs = spreads.count { it > MISALIGNED_US } * FRAME * US_PER_SAMPLE / 1000,
     )
 }
 
@@ -572,8 +622,7 @@ fun f2(x: Double) = if (x.isNaN()) "-" else "%.2f".format(x)
 
 /**
  * 시계 동기를 여러 난수로 v2.10과 비교하고, 자동 지연의 싱크를 중앙값으로 판정한다.
- * 한 번의 실행은 우연에 크게 흔들린다: 지연값이 바뀌는 순간 스피커끼리 잠깐 어긋나는데(알려진 문제),
- * 그 시간이 전체의 1%를 넘느냐에 따라 p99가 1ms와 20ms 사이를 오간다. 가장 나쁜 실행도 항상 함께 보인다.
+ * 한 번의 실행은 우연에 흔들려 좋고 나쁨을 가릴 수 없다. 가장 나쁜 실행도 항상 함께 보인다.
  */
 fun compareClocks(net: NetProfile): Boolean {
     val seeds = 1..20
@@ -602,7 +651,32 @@ fun compareClocks(net: NetProfile): Boolean {
     return failures.isEmpty()
 }
 
+/** 공통 지연이 바뀌는 동안 스피커끼리 어긋나는 시간. 값이 넉넉해 끊김이 없는 상태에서 지연만 바꿔 그 영향만 잰다. */
+fun compareSwitches(): Boolean {
+    // 자동 지연에서 흔한 크기(10~20ms)와 크게 줄이는 경우
+    val steps = listOf(10, 10, 20, -40, 10, -10, 30, -60, 10, 10, 50, -40)
+    var ms = 600
+    val script = steps.mapIndexed { i, d -> ms += d; 12.0 + i * 4 to ms }
+    val seeds = 1..10
+    val failures = mutableListOf<String>()
+    println("\n[지연이 바뀌는 순간] 공통 지연을 ${steps.size}번 바꾸는 동안 ${f1(MISALIGNED_US / 1000)}ms 넘게 어긋난 시간 — 난수 ${seeds.count()}개, 한 번 바꿀 때의 평균 / 가장 나쁜 실행의 평균, 가장 크게 어긋난 값")
+    for (net in listOf(GOOD, HOME, BUSY)) {
+        val per = HashMap<Switch, Double>()
+        for (sw in Switch.entries) {
+            val r = seeds.map { simulate(Config(net, 600, SrcTs.HW, Sched.SAMPLE, Comp.EXACT, 62, seed = it, switch = sw, delayScript = script)) }
+            val mis = r.map { it.misalignedMs / steps.size }
+            per[sw] = mis.average()
+            println("  ${net.label} · ${sw.label}: ${f1(mis.average())} / ${f1(mis.max())}ms, 최대 ${f2(r.maxOf { it.syncMax })}ms, 함께 낸 프레임 최소 ${f1(r.minOf { it.coverage } * 100)}%")
+            if (sw == Switch.NEW && mis.max() > 5) failures += "${net.label}: 바꿀 때마다 평균 ${f1(mis.max())}ms 동안 어긋난 실행이 있음"
+        }
+        if (per.getValue(Switch.OLD) < 50) failures += "${net.label}: 옛 방식의 어긋남이 재현되지 않음"
+    }
+    println(if (failures.isEmpty()) "  판정: 통과" else "  판정: 실패 — ${failures.joinToString()}")
+    return failures.isEmpty()
+}
+
 fun main(args: Array<String>) {
+    if ("--compare=switch" in args) exitProcess(if (compareSwitches()) 0 else 1)
     args.firstOrNull { it.startsWith("--compare=") }?.let { a ->
         val net = mapOf("good" to GOOD, "home" to HOME, "busy" to BUSY).getValue(a.substringAfter('='))
         exitProcess(if (compareClocks(net)) 0 else 1)
