@@ -120,9 +120,12 @@ private val SCENES = listOf(
     Scene("한 대가 꺼져 있음 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true, mustRefuse = true, place = ::oneMuted),
     Scene("한 대가 꺼져 있음 · 조용한 거실", LIVING, 35.0, mustRefuse = true, place = ::oneMuted),
     Scene("30~60cm로 조금 멀리 모음, 가린 것 없음 · 조용한 거실", LIVING, 35.0, findingLimitMs = 1.0) { r, m, i -> around(r, m, i, 0.30, 0.60) },
+    Scene("한 대가 더 심하게 가려짐 (20dB, 30~60cm) · 조용한 거실", LIVING, 35.0, place = ::oneDeeplyHidden),
 )
 
 private fun oneHidden(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.30, 0.60, if (i == 0) 15.0 else 0.0)
+
+private fun oneDeeplyHidden(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.30, 0.60, if (i == 0) 20.0 else 0.0)
 
 private fun oneMuted(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.05, 0.20).let { if (i == 0) Spot(it.at, it.axis, muted = true) else it }
 

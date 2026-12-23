@@ -85,8 +85,8 @@ object SyncChirp {
     private const val MIN_PEAK_TO_MEDIAN = 8.0
     /** 가장 큰 소리보다 이만큼 앞까지 먼저 온 소리를 찾는다 — 집 안에서 튕긴 소리는 대개 이 안에 온다 */
     private const val EARLY_US = 30_000L
-    /** 먼저 온 소리로 치는 크기: 가장 큰 소리의 30% (약 10dB 작은 것까지) */
-    private const val EARLY_RATIO = 0.3
+    /** 먼저 온 소리로 치는 크기: 가장 큰 소리의 10% (20dB 작은 것까지). 폰이 가려지면 곧장 온 소리가 이만큼 작아진다 */
+    private const val EARLY_RATIO = 0.1
     /** 상관의 꼭짓점과 윤곽의 꼭짓점이 어긋날 수 있는 샘플 수 (처프 가운데 음의 한 주기쯤) */
     private const val PEAK_MARGIN = 16
 }
@@ -98,10 +98,10 @@ object SyncCalibration {
     const val SEARCH_US = 250_000L
     /** 요청 후 첫 시험음까지 여유 (메시지가 스피커에 먼저 닿아야 한다) */
     const val LEAD_US = 400_000L
-    /** 스피커마다 시험음을 몇 번 낼지 — 순간적인 흔들림을 중앙값으로 걸러 낸다 */
-    const val ROUNDS = 3
+    /** 스피커마다 시험음을 몇 번 낼지. 절반이 넘게(세 번) 맞아야 하므로 두 번은 놓쳐도 된다 */
+    const val ROUNDS = 5
     /** 같은 스피커의 시험음들이 이 안에 모여야 진짜로 들은 것이다. 잡음을 잘못 들었으면 제각각 흩어진다 */
-    private const val AGREE_US = 3_000.0
+    private const val AGREE_US = 1_000.0
 
     /** 스피커 [index](0부터)의 [round]번째 시험음 예약 시각 */
     fun toneAtUs(baseUs: Long, speakers: Int, index: Int, round: Int): Long =

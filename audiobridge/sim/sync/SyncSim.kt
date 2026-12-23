@@ -399,7 +399,7 @@ fun simulate(cfg: Config): Result {
         }
     }
     val warmup = if (cfg.earlyUs != null) streamStart
-        else streamStart + if (cfg.comp == Comp.MEASURED) 20e6 else 10e6
+        else streamStart + if (cfg.comp == Comp.MEASURED) 24e6 else 10e6
     val tailUs = (if (cfg.delayMs == AUTO) 1_000 else cfg.delayMs) * 1000.0
     rxs.forEach { it.measureFrom = warmup; it.measureTo = totalUs - tailUs - 200_000 }
 
