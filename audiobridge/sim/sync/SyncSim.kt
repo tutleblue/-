@@ -164,6 +164,8 @@ class Config(
     val switch: Switch = Switch.NEW,
     /** 정해 둔 때에 공통 지연을 바꾼다: 스트림 시작 뒤 초 → ms */
     val delayScript: List<Pair<Double, Int>> = emptyList(),
+    /** 소리 맞추기의 마이크 녹음을 바깥(sim/room의 가상 방)에서 만든다: (스피커별 시험음이 난 시각, 녹음 시작 µs, 샘플 수) → 녹음 */
+    val mic: ((tones: List<List<Double>>, startUs: Double, samples: Int) -> FloatArray)? = null,
 )
 
 class Result(
@@ -178,6 +180,12 @@ class Result(
     val clockSpreadP99Us: Double,
     /** 스피커끼리 [MISALIGNED_US]보다 크게 어긋난 채 소리 낸 시간 (ms) */
     val misalignedMs: Double,
+    /** 스피커별로 각 소스 프레임이 소리로 나온 시각 (µs, 못 냈으면 NaN) */
+    val emission: List<DoubleArray>,
+    /** 스피커별 (내부 지연 + 보정값). 모두 같으면 완벽하게 맞춘 것이다 (µs) */
+    val alignUs: List<Double>,
+    /** 소리 맞추기에 성공했다 */
+    val calibrated: Boolean,
 )
 
 const val MISALIGNED_US = 3_000.0
@@ -501,6 +509,7 @@ fun simulate(cfg: Config): Result {
         sim.at(streamStart + 2e6) { report() }
     }
     // 음향 보정: 스피커를 송신 폰 옆에 모아 두고, 스피커마다 다른 소스 시각에 시험음 → 송신 폰 마이크 녹음에서 도착 시각 검출
+    var calibrated = false
     if (cfg.comp == Comp.MEASURED) {
         val calRng = Random(rng.nextInt())
         sim.at(streamStart + 8e6) {
@@ -509,7 +518,7 @@ fun simulate(cfg: Config): Result {
             rxs.forEachIndexed { i, rx -> rx.toneQueue.addAll(at[i]) }
             val total = SyncCalibration.LEAD_US + SyncCalibration.ROUNDS * rxs.size * SyncCalibration.SPACING_US
             sim.at(sim.now + total + rxs.maxOf { it.delayMs } * 1000.0 + 700_000) {
-                calibrateAcoustically(rxs, at, ::srcLocal, calRng)
+                calibrated = calibrateAcoustically(rxs, at, ::srcLocal, calRng)
             }
         }
     }
@@ -563,6 +572,7 @@ fun simulate(cfg: Config): Result {
         clockSpreadP99Us = pct((0 until rxs.minOf { it.clockErrUs.size })
             .map { i -> rxs.maxOf { it.clockErrUs[i] } - rxs.minOf { it.clockErrUs[i] } }.sorted(), 0.99),
         misalignedMs = spreads.count { it > MISALIGNED_US } * FRAME * US_PER_SAMPLE / 1000,
+        emission = rxs.map { it.emission }, alignUs = rxs.map { it.spec.dspUs + it.extraUs }, calibrated = calibrated,
     )
 }
 
@@ -570,17 +580,18 @@ fun simulate(cfg: Config): Result {
  * 가상 마이크 녹음을 만들고 실제 앱 코드(SyncChirp.find → SyncCalibration.compute)로 보정값을 구해 적용한다.
  * 녹음 = 스피커별 시험음(스피커마다 음색이 다름) + 벽 반사 두 번 + 잡음. 기기들이 붙어 있어 공기 중 거리 차는 0.3ms 이내.
  */
-private fun calibrateAcoustically(rxs: List<Rx>, atSrcUs: List<List<Long>>, srcLocal: (Double) -> Double, rng: Random) {
+private fun calibrateAcoustically(rxs: List<Rx>, atSrcUs: List<List<Long>>, srcLocal: (Double) -> Double, rng: Random): Boolean {
+    val room = rxs.first().cfg.mic
     // 기기를 송신 폰 옆에 붙여 둠: 스피커마다 공기 중 거리 차 0~0.3ms(약 10cm), 음색·음량·반사는 제각각
     val airUs = rxs.map { rng.nextDouble(0.0, 300.0) }
     val color = rxs.map { Triple(rng.nextDouble(0.15, 1.0), rng.nextDouble(0.2, 0.8),
         listOf(rng.nextDouble(3_000.0, 5_000.0) to 0.45, rng.nextDouble(6_000.0, 9_000.0) to 0.25)) }
-    val emitSrc = rxs.mapIndexed { i, rx -> rx.toneEmissions.map { srcLocal(it) + airUs[i] } }
+    val emitSrc = rxs.mapIndexed { i, rx -> rx.toneEmissions.map { srcLocal(it) + if (room == null) airUs[i] else 0.0 } }
     val recStart = atSrcUs.flatten().min() - 50_000.0
     val recEnd = emitSrc.flatten().filter { !it.isNaN() }.max() + 400_000
     val n = ((recEnd - recStart) / US_PER_SAMPLE).toInt()
-    val mic = FloatArray(n)
-    for ((i, emits) in emitSrc.withIndex()) {
+    val mic = room?.invoke(emitSrc, recStart, n) ?: FloatArray(n)
+    if (room == null) for ((i, emits) in emitSrc.withIndex()) {
         val (gain, lp, echoes) = color[i]
         val raw = FloatArray(n)
         for (e in emits) {
@@ -595,14 +606,14 @@ private fun calibrateAcoustically(rxs: List<Rx>, atSrcUs: List<List<Long>>, srcL
         var y = 0f
         for (j in 0 until n) { y += (raw[j] - y) * lp.toFloat(); mic[j] += y }
     }
-    for (j in 0 until n) mic[j] += (rng.nextDouble(-1.0, 1.0) * 0.02).toFloat()
+    if (room == null) for (j in 0 until n) mic[j] += (rng.nextDouble(-1.0, 1.0) * 0.02).toFloat()
 
     // 앱과 같은 계산: 스피커·회차마다 검출 → 스피커별 중앙값 → 새 보정값
     val template = SyncChirp.template(FS)
     val late = HashMap<Int, Double>()
     for ((i, rx) in rxs.withIndex()) {
         late[i] = SyncCalibration.measureLateUs(mic, recStart, FS, atSrcUs[i], rx.delayMs * 1000.0 + rx.extraUs, template)
-            ?: error("${rx.spec.name} 시험음을 못 찾음")
+            ?: if (room != null) return false else error("${rx.spec.name} 시험음을 못 찾음")
     }
     val cal = SyncCalibration.compute(late, rxs.indices.associateWith { rxs[it].extraUs.toLong() })
     rxs.forEachIndexed { i, rx -> rx.extraUs = cal.getValue(i).toDouble() }
@@ -613,6 +624,7 @@ private fun calibrateAcoustically(rxs: List<Rx>, atSrcUs: List<List<Long>>, srcL
         val shift = (got.zip(ideal).sumOf { it.first - it.second }) / rxs.size
         println("    [보정 진단] " + rxs.indices.joinToString(" / ") { "${rxs[it].spec.name} 오차 ${f2((got[it] - ideal[it] - shift) / 1000)}ms (거리 ${f2(airUs[it] / 1000)}ms)" })
     }
+    return true
 }
 
 // ───────────────────────── 보고 ─────────────────────────

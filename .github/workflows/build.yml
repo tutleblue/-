@@ -43,6 +43,22 @@ jobs:
           name: windows-smoke
           path: smoke-result
 
+  room-sim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: 가상 방 시뮬레이션 (소리 맞추기, 소파에서 듣기)
+        run: bash audiobridge/sim/room/run.sh room-result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: room-sim
+          path: room-result
+
   build:
     runs-on: ubuntu-latest
     steps:
