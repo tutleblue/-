@@ -109,7 +109,7 @@ private fun addAt(out: DoubleArray, pos: Double, gain: Double) {
 
 // ───────────────────────── 휴대폰 스피커와 마이크 ─────────────────────────
 
-private class Biquad(b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
+class Biquad(b0: Double, b1: Double, b2: Double, a0: Double, a1: Double, a2: Double) {
     private val b = doubleArrayOf(b0 / a0, b1 / a0, b2 / a0)
     private val a = doubleArrayOf(a1 / a0, a2 / a0)
     fun run(x: DoubleArray): DoubleArray {

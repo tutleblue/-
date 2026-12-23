@@ -50,14 +50,15 @@ private fun checkPhysics() {
 
     val open = Room("벽 없음", P3(20.0, 20.0, 20.0), 1.0, 1.0)
     val mic = P3(10.0, 10.0, 10.0)
-    fun energy(h: DoubleArray) = 10 * log10(h.sumOf { it * it })
     fun straight(d: Double) = open.impulse(P3(10.0 + d, 10.0, 10.0), null, mic, 0.05)
-    val drop = energy(straight(1.0)) - energy(straight(2.0))
+    // 크기와 울림은 폰 스피커가 내는 대역에서 잰다. 딱 소리(모든 높이)로 재면 쓰지도 않는 최저음과 최고음이 값을 바꾼다
+    val tone = DoubleArray(FS / 5) { SyncChirp.value((it - 1_000) * US_PER_SAMPLE) }
+    fun loudness(d: Double) = 10 * log10(convolve(tone, straight(d)).sumOf { it * it })
+    val drop = loudness(1.0) - loudness(2.0)
     check("거리가 두 배면 6dB 작아진다 (${f2(drop)}dB)", abs(drop - 6.02) < 0.1)
 
     // 앱의 시험음 검출기로 거리를 되재 본다
     val template = SyncChirp.template(FS)
-    val tone = DoubleArray(FS / 5) { SyncChirp.value((it - 1_000) * US_PER_SAMPLE) }
     val worst = listOf(0.1, 0.5, 1.234, 3.7, 8.0).maxOf { d ->
         val heard = convolve(tone, straight(d))
         val at = SyncChirp.find(FloatArray(heard.size) { heard[it].toFloat() }, template, 0, heard.size) ?: Double.NaN
@@ -74,7 +75,7 @@ private fun checkPhysics() {
     check("바닥에 튕긴 소리의 도착 (${f2(peak * 1000.0 / FS)}ms, 계산 ${f2(floorPath / hall.c * 1000)}ms)", abs(peak * 1000.0 / FS - floorPath / hall.c * 1000) < 0.05)
 
     val plain = Room("검증용", P3(5.3, 4.1, 2.6), 0.2, 0.2)
-    val rt = measuredReverbSeconds(plain.impulse(P3(1.2, 0.9, 1.1), null, P3(3.9, 2.8, 1.5), 0.6))
+    val rt = measuredReverbSeconds(Biquad.highPass(1_000.0).run(plain.impulse(P3(1.2, 0.9, 1.1), null, P3(3.9, 2.8, 1.5), 0.6)))
     check("울림이 사라지는 시간 ${f2(rt)}초 (Eyring 공식 ${f2(plain.eyringSeconds())}초)", abs(rt / plain.eyringSeconds() - 1) < 0.3)
 }
 
