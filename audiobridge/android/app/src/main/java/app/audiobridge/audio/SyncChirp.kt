@@ -3,6 +3,9 @@ package app.audiobridge.audio
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
 
 /**
@@ -19,13 +22,15 @@ object SyncChirp {
     private const val AMPLITUDE = 0.5
 
     /** 시작부터 [tUs] 지난 순간의 값 (-1..1). 범위 밖이면 0. */
-    fun value(tUs: Double): Double {
+    fun value(tUs: Double): Double = wave(tUs, 0.0)
+
+    private fun wave(tUs: Double, shift: Double): Double {
         if (tUs < 0 || tUs >= DURATION_US) return 0.0
         val t = tUs / 1e6
         val dur = DURATION_US / 1e6
         val phase = 2 * PI * (F0 * t + (F1 - F0) / (2 * dur) * t * t)
         val window = 0.5 - 0.5 * cos(2 * PI * t / dur) // 양 끝을 부드럽게 (딸깍 소리 방지)
-        return AMPLITUDE * window * sin(phase)
+        return AMPLITUDE * window * sin(phase + shift)
     }
 
     fun template(sampleRate: Int): FloatArray {
@@ -34,16 +39,15 @@ object SyncChirp {
     }
 
     /**
-     * [signal]의 [from, to) 구간에서 처프가 시작하는 위치(샘플, 소수점 포함)를 찾는다.
-     * 정규화한 상관의 최댓값이 주변 잡음보다 충분히 크지 않으면 null (안 들렸음).
+     * [signal]의 [from, to) 구간에서 처프가 처음 도착한 위치(샘플, 소수점 포함)를 찾는다.
+     * 가장 큰 소리가 아니라 가장 먼저 온 소리를 고른다: 폰이 가려지면 벽에 튕겨 늦게 온 소리가 더 크다.
+     * 녹음 크기는 따지지 않고 주변 잡음보다 충분히 큰지만 본다. 아니면 null (안 들렸음).
      */
     fun find(signal: FloatArray, template: FloatArray, from: Int, to: Int): Double? {
         val start = from.coerceAtLeast(0)
         val end = (to - template.size).coerceAtMost(signal.size - template.size)
         if (end <= start + 2) return null
         val corr = DoubleArray(end - start)
-        var tplEnergy = 0.0
-        for (v in template) tplEnergy += v * v
         for (i in corr.indices) {
             var acc = 0.0
             val base = start + i
@@ -54,20 +58,37 @@ object SyncChirp {
         for (i in corr.indices) if (corr[i] > corr[best]) best = i
         // 잡음 기준: 상관 크기의 중앙값
         val sorted = corr.copyOf().also { it.sort() }
-        val median = sorted[sorted.size / 2]
-        if (corr[best] < median * MIN_PEAK_TO_MEDIAN || corr[best] < tplEnergy * MIN_RELATIVE_LEVEL) return null
+        val noise = sorted[sorted.size / 2] * MIN_PEAK_TO_MEDIAN
+        if (corr[best] <= 0.0 || corr[best] < noise) return null
+
+        // 가장 큰 곳부터 조금 앞까지만 상관의 '윤곽'을 구한다. 스피커가 소리의 위상을 돌려도 윤곽의 꼭짓점은 그대로다.
+        val lo = max(0, best - (EARLY_US * template.size / DURATION_US).toInt())
+        val hi = min(corr.size - 1, best + PEAK_MARGIN)
+        val quadrature = FloatArray(template.size) { wave(it * DURATION_US.toDouble() / template.size, PI / 2).toFloat() }
+        val outline = DoubleArray(hi - lo + 1) { i ->
+            var re = 0.0; var im = 0.0
+            val base = start + lo + i
+            for (k in template.indices) { re += signal[base + k] * template[k]; im += signal[base + k] * quadrature[k] }
+            hypot(re, im)
+        }
+        val enough = max(noise, outline.max() * EARLY_RATIO)
+        val first = (1 until outline.size - 1).firstOrNull {
+            outline[it] >= enough && outline[it] >= outline[it - 1] && outline[it] > outline[it + 1]
+        } ?: return (start + best).toDouble()
         // 꼭짓점 앞뒤로 포물선 보간 → 1샘플 이하 정밀도
-        val offset = if (best in 1 until corr.size - 1) {
-            val a = corr[best - 1]; val b = corr[best]; val c = corr[best + 1]
-            val d = a - 2 * b + c
-            if (d != 0.0) (0.5 * (a - c) / d).coerceIn(-0.5, 0.5) else 0.0
-        } else 0.0
-        return start + best + offset
+        val a = outline[first - 1]; val b = outline[first]; val c = outline[first + 1]
+        val d = a - 2 * b + c
+        val offset = if (d != 0.0) (0.5 * (a - c) / d).coerceIn(-0.5, 0.5) else 0.0
+        return start + lo + first + offset
     }
 
     private const val MIN_PEAK_TO_MEDIAN = 8.0
-    /** 녹음 크기가 시험음의 1% 수준도 안 되면 못 들은 것으로 본다 */
-    private const val MIN_RELATIVE_LEVEL = 0.01
+    /** 가장 큰 소리보다 이만큼 앞까지 먼저 온 소리를 찾는다 — 집 안에서 튕긴 소리는 대개 이 안에 온다 */
+    private const val EARLY_US = 30_000L
+    /** 먼저 온 소리로 치는 크기: 가장 큰 소리의 30% (약 10dB 작은 것까지) */
+    private const val EARLY_RATIO = 0.3
+    /** 상관의 꼭짓점과 윤곽의 꼭짓점이 어긋날 수 있는 샘플 수 (처프 가운데 음의 한 주기쯤) */
+    private const val PEAK_MARGIN = 16
 }
 
 /** 녹음으로 잰 스피커별 도착 시각 → 새 음향 보정값 (순수 Kotlin, 가상 시뮬 공용). */
@@ -79,6 +100,8 @@ object SyncCalibration {
     const val LEAD_US = 400_000L
     /** 스피커마다 시험음을 몇 번 낼지 — 순간적인 흔들림을 중앙값으로 걸러 낸다 */
     const val ROUNDS = 3
+    /** 같은 스피커의 시험음들이 이 안에 모여야 진짜로 들은 것이다. 잡음을 잘못 들었으면 제각각 흩어진다 */
+    private const val AGREE_US = 3_000.0
 
     /** 스피커 [index](0부터)의 [round]번째 시험음 예약 시각 */
     fun toneAtUs(baseUs: Long, speakers: Int, index: Int, round: Int): Long =
@@ -88,7 +111,7 @@ object SyncCalibration {
      * 녹음에서 한 스피커의 시험음들을 찾아 "실제 소리 시각 − 예약 시각"의 중앙값(µs)을 낸다.
      * @param recStartUs 녹음 첫 샘플의 시각 (예약 시각과 같은 소스 시계)
      * @param expectedLagUs 대략 이만큼 늦게 들릴 것 (공통 지연 + 그 스피커의 추가 지연) — 이 근처 ±[SEARCH_US]만 찾는다
-     * @return 절반 넘게 못 찾으면 null
+     * @return 절반이 넘는 시험음이 서로 [AGREE_US] 안에서 같은 값을 내지 않으면 null
      */
     fun measureLateUs(
         recording: FloatArray, recStartUs: Double, sampleRate: Int,
@@ -101,8 +124,9 @@ object SyncCalibration {
             val to = ((expected + SEARCH_US) / usPerSample).toInt()
             SyncChirp.find(recording, template, from, to)?.let { recStartUs + it * usPerSample - at }
         }.sorted()
-        if (found.size * 2 <= toneAtUs.size) return null
-        return found[found.size / 2]
+        val agreed = found.map { a -> found.filter { it >= a && it <= a + AGREE_US } }.maxByOrNull { it.size } ?: return null
+        if (agreed.size * 2 <= toneAtUs.size) return null
+        return agreed[agreed.size / 2]
     }
 
     /**

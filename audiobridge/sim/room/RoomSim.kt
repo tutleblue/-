@@ -82,14 +82,16 @@ private fun checkPhysics() {
 // ───────────────────────── 2. 여러 장소에서 소리 맞추기 ─────────────────────────
 
 /** 스피커 한 대: 자리, 향한 쪽, 곧장 오는 길이 가려진 정도 */
-private class Spot(val at: P3, val axis: P3, val directLossDb: Double = 0.0)
+private class Spot(val at: P3, val axis: P3, val directLossDb: Double = 0.0, val muted: Boolean = false)
 
 private class Scene(
     val label: String, val room: Room, val noiseDb: Double, val clatter: Boolean = false,
     /** 이 앱이 안내하는 사용법이라 반드시 잘 되어야 한다 */
     val mustWork: Boolean = false,
-    /** 녹음한 뒤 숫자만 이만큼 키운다. 잡음도 함께 커지므로 들리는 내용은 같다 — 앱의 '너무 작다' 기준만 비켜 간다 */
-    val recordingGain: Float = 1f,
+    /** 마이크 자리에서 도착 시각을 잘못 찾은 몫의 한계 (ms). 매번 들어야 한다 */
+    val findingLimitMs: Double? = null,
+    /** 한 대가 꺼져 있어 매번 '못 들음'이 나와야 한다 */
+    val mustRefuse: Boolean = false,
     val place: (Random, P3, Int) -> Spot,
 )
 
@@ -111,16 +113,18 @@ private fun anywhere(rng: Random, room: Room) =
 private val SCENES = listOf(
     Scene("안내대로 폰 둘레 5~20cm에 모음 · 조용한 거실", LIVING, 35.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("같은 방법 · TV 켜 둔 거실 (55dB)", LIVING, 55.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
-    Scene("같은 방법 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
-    Scene("같은 방법 · 울리는 타일 욕실", BATH, 40.0) { r, m, i -> around(r, m, i, 0.05, 0.20) },
-    Scene("한 대가 책에 가려짐 (30~60cm) · 조용한 거실", LIVING, 35.0, place = ::oneHidden),
-    Scene("모으지 않고 방 여기저기 둔 채 누름 · 조용한 거실", LIVING, 35.0, place = ::scattered),
-    Scene("[원인 가르기] 책에 가려짐, 녹음 숫자만 10배", LIVING, 35.0, recordingGain = 10f, place = ::oneHidden),
-    Scene("[원인 가르기] 방 여기저기, 녹음 숫자만 10배", LIVING, 35.0, recordingGain = 10f, place = ::scattered),
-    Scene("30~60cm로 조금 멀리 모음, 가린 것 없음 · 조용한 거실", LIVING, 35.0) { r, m, i -> around(r, m, i, 0.30, 0.60) },
+    Scene("같은 방법 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
+    Scene("같은 방법 · 울리는 타일 욕실", BATH, 40.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
+    Scene("한 대가 책에 가려짐 (30~60cm) · 조용한 거실", LIVING, 35.0, findingLimitMs = 2.0, place = ::oneHidden),
+    Scene("모으지 않고 방 여기저기 둔 채 누름 · 조용한 거실", LIVING, 35.0, findingLimitMs = 2.0, place = ::scattered),
+    Scene("한 대가 꺼져 있음 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true, mustRefuse = true, place = ::oneMuted),
+    Scene("한 대가 꺼져 있음 · 조용한 거실", LIVING, 35.0, mustRefuse = true, place = ::oneMuted),
+    Scene("30~60cm로 조금 멀리 모음, 가린 것 없음 · 조용한 거실", LIVING, 35.0, findingLimitMs = 1.0) { r, m, i -> around(r, m, i, 0.30, 0.60) },
 )
 
 private fun oneHidden(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.30, 0.60, if (i == 0) 15.0 else 0.0)
+
+private fun oneMuted(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.05, 0.20).let { if (i == 0) Spot(it.at, it.axis, muted = true) else it }
 
 private fun scattered(rng: Random, mic: P3, i: Int) =
     generateSequence { anywhere(rng, LIVING) }.first { (it - mic).length > 1.0 }.let { Spot(it, (mic - it).unit()) }
@@ -130,6 +134,7 @@ private fun record(scene: Scene, mic: P3, spots: List<Spot>, tones: List<List<Do
     val ear = ambient(n, scene.noiseDb, scene.clatter, rng)
     val micRate = 1 + rng.nextDouble(-40e-6, 40e-6) // 마이크 칩의 속도 오차
     for ((i, spot) in spots.withIndex()) {
+        if (spot.muted) continue
         val x = DoubleArray(n)
         for (t in tones[i]) {
             if (t.isNaN()) continue
@@ -139,7 +144,7 @@ private fun record(scene: Scene, mic: P3, spots: List<Spot>, tones: List<List<Do
         val heard = convolve(PhoneSpeaker(rng).play(x), scene.room.impulse(spot.at, spot.axis, mic, 0.35, spot.directLossDb))
         for (j in 0 until n) ear[j] += heard[j]
     }
-    return phoneMic(ear).also { for (j in it.indices) it[j] *= scene.recordingGain }
+    return phoneMic(ear)
 }
 
 private val template = SyncChirp.template(FS)
@@ -169,6 +174,8 @@ private fun runScene(scene: Scene, id: Int) {
         "(맞추기 전 ${f1(before / 1000)}ms, 거리 차이 중앙값 ${f2(mid(airOnly))}ms, 도착 시각을 잘못 찾은 몫 중앙값 ${f2(mid(finding))}ms / 가장 나쁨 ${f2(finding.lastOrNull() ?: Double.NaN)}ms)")
     println("@@scene {\"label\":\"${scene.label}\",\"trials\":$TRIALS,\"notHeard\":$notHeard,\"median\":${num(mid(errors))},\"worst\":${num(worst)},\"air\":${num(mid(airOnly))},\"finding\":${num(mid(finding))},\"findingWorst\":${num(finding.lastOrNull() ?: Double.NaN)}}")
     if (scene.mustWork) check("안내대로 하면 매번 듣고 1ms 안으로 맞춘다", notHeard == 0 && worst <= 1.0)
+    scene.findingLimitMs?.let { check("매번 듣고, 도착 시각을 ${f1(it)}ms 안으로 찾는다", notHeard == 0 && finding.last() <= it) }
+    if (scene.mustRefuse) check("꺼진 스피커를 들었다고 착각하지 않는다", notHeard == TRIALS)
 }
 
 private fun num(x: Double) = if (x.isNaN()) "null" else "%.3f".format(java.util.Locale.ROOT, x)
@@ -245,10 +252,11 @@ private fun listen(dir: File) {
     dir.mkdirs()
     println("[소파에서 듣기] ${LIVING.label} ${LIVING.size.x}×${LIVING.size.y}m, 스피커 세 대")
     val near = SCENES[0]
-    fun run(comp: Comp = Comp.NONE, old: Boolean = false, switch: Switch = Switch.NEW, script: List<Pair<Double, Int>> = emptyList()): Result {
+    fun run(comp: Comp = Comp.NONE, old: Boolean = false, switch: Switch = Switch.NEW, script: List<Pair<Double, Int>> = emptyList(), atSofa: Boolean = false): Result {
         val rng = Random(42)
-        val mic = P3(2.5, 2.0, 0.75)
-        val spots = RECEIVERS.indices.map { near.place(rng, mic, it) }
+        // 스피커를 소스 폰 옆에 모으거나, 스피커는 제자리에 두고 소스 폰을 듣는 자리에 놓는다
+        val mic = if (atSofa) SOFA else P3(2.5, 2.0, 0.75)
+        val spots = RECEIVERS.indices.map { if (atSofa) Spot(HOME_SPOTS[it], (P3(2.5, 2.0, 1.0) - HOME_SPOTS[it]).unit()) else near.place(rng, mic, it) }
         return simulate(Config(HOME, 300, SrcTs.HW, Sched.SAMPLE, comp, FROM_S + LISTEN_S + 6, seed = 7, switch = switch, delayScript = script,
             mixedClocks = old, gate = !old, clk = if (old) Clk.V210 else Clk.NEW,
             mic = { tones, start, n -> record(near, mic, spots, tones, start, n, rng) }))
@@ -258,6 +266,7 @@ private fun listen(dir: File) {
         Triple("old-slept", "v2.10.25, 몇 시간 켜 둔 폰", run(old = true)),
         Triple("before", "v2.11, 소리 맞추기 전", run()),
         Triple("after", "v2.11, 소리 맞춘 뒤", run(Comp.MEASURED)),
+        Triple("after-sofa", "v2.11, 소스 폰을 소파에 두고 맞춘 뒤", run(Comp.MEASURED, atSofa = true)),
         Triple("switch-old", "지연이 세 번 바뀜, 옛 방식", run(Comp.EXACT, switch = Switch.OLD, script = script)),
         Triple("switch-new", "지연이 세 번 바뀜, 지금 방식", run(Comp.EXACT, script = script)),
     )
@@ -290,6 +299,11 @@ private fun listen(dir: File) {
         json += "{\"file\":\"$file\",\"label\":\"$label\",\"lagMs\":[${ms.joinToString(",") { if (it == null) "null" else num(it) }}]}"
         when (file) {
             "old-slept" -> check("v2.10.25에서 오래 잠든 폰은 소리가 안 난다", ms[0] == null)
+            "after-sofa" -> {
+                val arrive = ms.filterNotNull().zip(HOME_SPOTS) { l, s -> l + (s - SOFA).length / LIVING.c * 1000 }
+                val spread = arrive.max() - arrive.min()
+                check("소스 폰을 소파에 두고 맞추면 소파에 1ms 안으로 함께 도착한다 (${f2(spread)}ms)", r.calibrated && arrive.size == 3 && spread <= 1.0)
+            }
             "after" -> check("소리를 맞추면 스피커끼리 1ms 안", ms.filterNotNull().let { it.size == 3 && it.max() <= 1.0 })
         }
     }

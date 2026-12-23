@@ -8,6 +8,7 @@ import app.audiobridge.audio.PlaybackClock
 import app.audiobridge.audio.PlayoutScheduler
 import app.audiobridge.audio.SwitchFader
 import app.audiobridge.audio.SyncCalibration
+import app.audiobridge.audio.SyncChirp
 import app.audiobridge.net.Pairing
 import app.audiobridge.net.ReconnectPolicy
 import app.audiobridge.net.ReconnectPolicy.Next
@@ -44,6 +45,7 @@ fun main() {
     reconnect()
     pairing()
     calibration()
+    hearing()
     delays()
     delaySwitch()
     tcpPipe()
@@ -178,6 +180,44 @@ private fun calibration() {
     check("상한", book.currentUs == 300_000L)
     val fresh = CalibrationBook({ null }, { _, _ -> }, 300_000)
     check("한 번도 안 맞췄으면 알리지 않는다", !fresh.switchTo("wired"))
+}
+
+private fun hearing() {
+    println("[시험음 찾기]")
+    val fs = 48_000
+    val template = SyncChirp.template(fs)
+    // 시험음(시작 샘플, 크기)들과 잡음을 섞은 0.5초 녹음. 휴대폰처럼 16비트로 끊는다
+    fun recording(seed: Int, noise: Double, vararg tones: Pair<Double, Double>): FloatArray {
+        val rng = kotlin.random.Random(seed)
+        return FloatArray(fs / 2) { i ->
+            val v = tones.sumOf { (at, gain) -> gain * SyncChirp.value((i - at) * 1e6 / fs) } + rng.nextDouble(-1.0, 1.0) * noise
+            (Math.round(v * 32_768) / 32_768.0).toFloat()
+        }
+    }
+    fun find(x: FloatArray) = SyncChirp.find(x, template, 0, x.size)
+    fun near(at: Double?, want: Double, samples: Double) = at != null && kotlin.math.abs(at - want) <= samples
+    check("보통 크기를 0.02ms 안으로 찾는다", (1..5).all { near(find(recording(it, 0.002, 9_000.4 to 0.3)), 9_000.4, 1.0) })
+    check("시험음의 0.3%로 작아도 또렷하면 찾는다", (1..5).all { near(find(recording(it, 0.0003, 9_000.0 to 0.003)), 9_000.0, 3.0) })
+    check("5ms 뒤에 튕긴 소리가 두 배 커도 먼저 온 것을 고른다", (1..5).all { near(find(recording(it, 0.002, 9_000.0 to 0.1, 9_240.0 to 0.2)), 9_000.0, 2.0) })
+    check("잡음뿐이면 못 들은 것이다", (1..20).all { find(recording(it, 0.05)) == null })
+    check("소리 없는 녹음도 못 들은 것이다", find(FloatArray(fs / 2)) == null)
+
+    val at = listOf(0L, 600_000L, 1_200_000L)
+    // 회차마다 예약보다 200ms 뒤에서 [offMs]만큼 더 벗어나 들린 녹음
+    fun late(vararg offMs: Double?): Double? {
+        val x = FloatArray(fs * 2)
+        for ((r, off) in offMs.withIndex()) if (off != null) {
+            val from = (at[r] / 1e6 + 0.2 + off / 1000) * fs
+            for (i in from.toInt() until from.toInt() + template.size) x[i] += (0.2 * SyncChirp.value((i - from) * 1e6 / fs)).toFloat()
+        }
+        val rng = kotlin.random.Random(1)
+        for (i in x.indices) x[i] += (rng.nextDouble(-1.0, 1.0) * 0.001).toFloat()
+        return SyncCalibration.measureLateUs(x, 0.0, fs, at, 200_000.0, template)
+    }
+    check("세 번이 비슷하면 가운데 값", near(late(1.0, 1.2, 1.4), 201_200.0, 50.0))
+    check("한 번 엉뚱하게 들려도 나머지 둘을 따른다", late(1.0, 90.0, 1.2).let { it != null && it in 200_900.0..201_300.0 })
+    check("세 번이 제각각이면 못 들은 것이다", late(-80.0, 10.0, 90.0) == null)
+    check("한 번만 들리면 못 들은 것이다", late(null, 1.0, null) == null)
 }
 
 private fun delays() {
