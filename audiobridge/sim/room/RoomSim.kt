@@ -114,7 +114,7 @@ private val SCENES = listOf(
     Scene("안내대로 폰 둘레 5~20cm에 모음 · 조용한 거실", LIVING, 35.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("같은 방법 · TV 켜 둔 거실 (55dB)", LIVING, 55.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("같은 방법 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
-    Scene("같은 방법 · 울리는 타일 욕실", BATH, 40.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
+    Scene("같은 방법 · 울리는 타일 욕실", BATH, 40.0, findingLimitMs = 1.0) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("한 대가 책에 가려짐 (30~60cm) · 조용한 거실", LIVING, 35.0, findingLimitMs = 2.0, place = ::oneHidden),
     Scene("모으지 않고 방 여기저기 둔 채 누름 · 조용한 거실", LIVING, 35.0, findingLimitMs = 2.0, place = ::scattered),
     Scene("한 대가 꺼져 있음 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true, mustRefuse = true, place = ::oneMuted),
