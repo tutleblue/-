@@ -153,7 +153,7 @@ private fun runScene(scene: Scene, id: Int) {
     fun mid(a: List<Double>) = if (a.isEmpty()) Double.NaN else a[a.size / 2]
     val worst = errors.lastOrNull() ?: Double.NaN
     val before = RECEIVERS.maxOf { it.dspUs } - RECEIVERS.minOf { it.dspUs }
-    println("${scene.label}\n    못 들음 $notHeard/$TRIALS번 · 맞춘 뒤 남은 어긋남 중앙값 ${f2(mid(errors))}ms, 가장 나쁨 ${f2(worst)}ms " +
+    println("${scene.label}\n    못 들음 $notHeard/${TRIALS}번 · 맞춘 뒤 남은 어긋남 중앙값 ${f2(mid(errors))}ms, 가장 나쁨 ${f2(worst)}ms " +
         "(맞추기 전 ${f1(before / 1000)}ms, 거리 차이만의 몫 중앙값 ${f2(mid(airOnly))}ms)")
     println("@@scene {\"label\":\"${scene.label}\",\"trials\":$TRIALS,\"notHeard\":$notHeard,\"median\":${num(mid(errors))},\"worst\":${num(worst)},\"air\":${num(mid(airOnly))}}")
     if (scene.mustWork) check("안내대로 하면 매번 듣고 1ms 안으로 맞춘다", notHeard == 0 && worst <= 1.0)
