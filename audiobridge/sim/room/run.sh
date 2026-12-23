@@ -31,7 +31,7 @@ sim() { java -Dstdout.encoding=UTF-8 -Dfile.encoding=UTF-8 -cp "$OUT/stubs:$OUT/
 
 sim --check | tee "$RESULT/report.txt"   # 방 계산이 틀리면 나머지는 뜻이 없으니 여기서 멈춘다
 # 장소들은 서로 무관해서 동시에 돌린다
-jobs=(--scene=0,1 --scene=2,3 --scene=4,5 "--listen=$RESULT")
+jobs=(--scene=0,1,2 --scene=3,4 --scene=5,6 --scene=7,8 "--listen=$RESULT")
 pids=()
 for i in "${!jobs[@]}"; do sim "${jobs[$i]}" > "$OUT/$i.log" 2>&1 & pids+=($!); done
 failed=0

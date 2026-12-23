@@ -88,6 +88,8 @@ private class Scene(
     val label: String, val room: Room, val noiseDb: Double, val clatter: Boolean = false,
     /** 이 앱이 안내하는 사용법이라 반드시 잘 되어야 한다 */
     val mustWork: Boolean = false,
+    /** 녹음한 뒤 숫자만 이만큼 키운다. 잡음도 함께 커지므로 들리는 내용은 같다 — 앱의 '너무 작다' 기준만 비켜 간다 */
+    val recordingGain: Float = 1f,
     val place: (Random, P3, Int) -> Spot,
 )
 
@@ -111,11 +113,17 @@ private val SCENES = listOf(
     Scene("같은 방법 · TV 켜 둔 거실 (55dB)", LIVING, 55.0, mustWork = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("같은 방법 · 시끄러운 카페 (70dB, 그릇 소리)", CAFE, 70.0, clatter = true) { r, m, i -> around(r, m, i, 0.05, 0.20) },
     Scene("같은 방법 · 울리는 타일 욕실", BATH, 40.0) { r, m, i -> around(r, m, i, 0.05, 0.20) },
-    Scene("한 대가 책에 가려짐 (30~60cm) · 조용한 거실", LIVING, 35.0) { r, m, i -> around(r, m, i, 0.30, 0.60, if (i == 0) 15.0 else 0.0) },
-    Scene("모으지 않고 방 여기저기 둔 채 누름 · 조용한 거실", LIVING, 35.0) { r, m, _ ->
-        generateSequence { anywhere(r, LIVING) }.first { (it - m).length > 1.0 }.let { Spot(it, (m - it).unit()) }
-    },
+    Scene("한 대가 책에 가려짐 (30~60cm) · 조용한 거실", LIVING, 35.0, place = ::oneHidden),
+    Scene("모으지 않고 방 여기저기 둔 채 누름 · 조용한 거실", LIVING, 35.0, place = ::scattered),
+    Scene("[원인 가르기] 책에 가려짐, 녹음 숫자만 10배", LIVING, 35.0, recordingGain = 10f, place = ::oneHidden),
+    Scene("[원인 가르기] 방 여기저기, 녹음 숫자만 10배", LIVING, 35.0, recordingGain = 10f, place = ::scattered),
+    Scene("30~60cm로 조금 멀리 모음, 가린 것 없음 · 조용한 거실", LIVING, 35.0) { r, m, i -> around(r, m, i, 0.30, 0.60) },
 )
+
+private fun oneHidden(rng: Random, mic: P3, i: Int) = around(rng, mic, i, 0.30, 0.60, if (i == 0) 15.0 else 0.0)
+
+private fun scattered(rng: Random, mic: P3, i: Int) =
+    generateSequence { anywhere(rng, LIVING) }.first { (it - mic).length > 1.0 }.let { Spot(it, (mic - it).unit()) }
 
 /** 소스 폰 마이크의 녹음. 시각은 소스 시계(µs) */
 private fun record(scene: Scene, mic: P3, spots: List<Spot>, tones: List<List<Double>>, startUs: Double, n: Int, rng: Random): FloatArray {
@@ -131,14 +139,14 @@ private fun record(scene: Scene, mic: P3, spots: List<Spot>, tones: List<List<Do
         val heard = convolve(PhoneSpeaker(rng).play(x), scene.room.impulse(spot.at, spot.axis, mic, 0.35, spot.directLossDb))
         for (j in 0 until n) ear[j] += heard[j]
     }
-    return phoneMic(ear)
+    return phoneMic(ear).also { for (j in it.indices) it[j] *= scene.recordingGain }
 }
 
 private val template = SyncChirp.template(FS)
 private const val TRIALS = 16
 
 private fun runScene(scene: Scene, id: Int) {
-    val errors = ArrayList<Double>(); val airOnly = ArrayList<Double>()
+    val errors = ArrayList<Double>(); val airOnly = ArrayList<Double>(); val finding = ArrayList<Double>()
     var notHeard = 0
     for (seed in 1..TRIALS) {
         val rng = Random(seed * 1_000 + id)
@@ -148,15 +156,18 @@ private fun runScene(scene: Scene, id: Int) {
             mic = { tones, start, n -> record(scene, mic, spots, tones, start, n, rng) }))
         if (!r.calibrated) { notHeard++; continue }
         errors += (r.alignUs.max() - r.alignUs.min()) / 1000
-        airOnly += spots.map { (it.at - mic).length }.let { (it.max() - it.min()) / scene.room.c * 1000 }
+        val airUs = spots.map { (it.at - mic).length / scene.room.c * 1e6 }
+        airOnly += (airUs.max() - airUs.min()) / 1000
+        // 마이크 자리에서는 거리까지 합쳐 모두 같은 때 닿아야 한다. 거기서 벗어난 만큼이 도착 시각을 잘못 찾은 몫이다
+        finding += r.alignUs.zip(airUs) { a, d -> a + d }.let { (it.max() - it.min()) / 1000 }
     }
-    errors.sort(); airOnly.sort()
+    errors.sort(); airOnly.sort(); finding.sort()
     fun mid(a: List<Double>) = if (a.isEmpty()) Double.NaN else a[a.size / 2]
     val worst = errors.lastOrNull() ?: Double.NaN
     val before = RECEIVERS.maxOf { it.dspUs } - RECEIVERS.minOf { it.dspUs }
     println("${scene.label}\n    못 들음 $notHeard/${TRIALS}번 · 맞춘 뒤 남은 어긋남 중앙값 ${f2(mid(errors))}ms, 가장 나쁨 ${f2(worst)}ms " +
-        "(맞추기 전 ${f1(before / 1000)}ms, 거리 차이만의 몫 중앙값 ${f2(mid(airOnly))}ms)")
-    println("@@scene {\"label\":\"${scene.label}\",\"trials\":$TRIALS,\"notHeard\":$notHeard,\"median\":${num(mid(errors))},\"worst\":${num(worst)},\"air\":${num(mid(airOnly))}}")
+        "(맞추기 전 ${f1(before / 1000)}ms, 거리 차이 중앙값 ${f2(mid(airOnly))}ms, 도착 시각을 잘못 찾은 몫 중앙값 ${f2(mid(finding))}ms / 가장 나쁨 ${f2(finding.lastOrNull() ?: Double.NaN)}ms)")
+    println("@@scene {\"label\":\"${scene.label}\",\"trials\":$TRIALS,\"notHeard\":$notHeard,\"median\":${num(mid(errors))},\"worst\":${num(worst)},\"air\":${num(mid(airOnly))},\"finding\":${num(mid(finding))},\"findingWorst\":${num(finding.lastOrNull() ?: Double.NaN)}}")
     if (scene.mustWork) check("안내대로 하면 매번 듣고 1ms 안으로 맞춘다", notHeard == 0 && worst <= 1.0)
 }
 
