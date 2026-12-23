@@ -12,34 +12,40 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import app.audiobridge.net.Protocol
-import java.io.DataOutputStream
+import app.audiobridge.net.SendTarget
+import app.audiobridge.net.TcpAudioPipe
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.InetSocketAddress
-import java.net.Socket
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
 
 enum class CaptureSource { MIC, INTERNAL }
 
-/** 송신 목적지. [channel] 0=양쪽(원본), 1=왼쪽만(모노), 2=오른쪽만(모노) — 스테레오 페어용 */
-data class SendTarget(val addr: InetSocketAddress, val channel: Int = 0)
-
 /**
  * 이 기기 소리(마이크 또는 미디어 캡처)를 상대(들)에게 보낸다.
  * UDP는 [targetsProvider]가 주는 여러 목적지에 같은 패킷을 복제 송신(다대일 스피커),
- * TCP(안정)는 단일 목적지 전용.
+ * TCP(안정)는 단일 목적지 전용. 소리를 담는 동안 [setTcpTarget]으로 붙이거나 떼서 UDP로 갈아탈 수 있다.
  * 패킷 타임스탬프는 clk 동기와 같은 시계(elapsedRealtimeNanos)를 쓴다.
  */
 class ModeBSender(
     private val targetsProvider: () -> List<SendTarget>,
-    private val tcpTarget: InetSocketAddress?,
     private val source: CaptureSource,
     private val projection: MediaProjection?,
     private val onLevel: (Float) -> Unit,
     private val onError: (String) -> Unit,
+    /** TCP 통로를 열지 못했거나 끊겼다 (소리 담기는 계속된다) */
+    private val onTcpLost: () -> Unit = {},
 ) {
+    private val pipe = TcpAudioPipe { if (running) onTcpLost() }
+    @Volatile private var tcpChannel = 0
+
+    /** TCP로 보낼 목적지. null이면 TCP로는 보내지 않는다. 비차단. */
+    fun setTcpTarget(target: SendTarget?) {
+        tcpChannel = target?.channel ?: 0
+        pipe.setTarget(target?.addr)
+    }
+
     @Volatile private var running = false
 
     val channels: Int get() = if (source == CaptureSource.INTERNAL) 2 else 1
@@ -75,6 +81,7 @@ class ModeBSender(
 
     fun stop() {
         running = false
+        pipe.close()
     }
 
     @SuppressLint("MissingPermission") // RECORD_AUDIO는 UI에서 확인 후 호출
@@ -142,18 +149,9 @@ class ModeBSender(
         val frame = ByteArray(frameBytes)
         val packet = ByteArray(Protocol.HEADER_SIZE + frameBytes)
         var udp: DatagramSocket? = null
-        var tcpOut: DataOutputStream? = null
-        var tcpSocket: Socket? = null
         try {
-            if (tcpTarget != null) {
-                tcpSocket = Socket().apply {
-                    tcpNoDelay = true
-                    connect(tcpTarget, 4000)
-                }
-                tcpOut = DataOutputStream(tcpSocket.getOutputStream())
-            } else {
-                udp = DatagramSocket()
-            }
+            val sock = DatagramSocket()
+            udp = sock
             rec.startRecording()
             if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 onError("소리 담기가 시작되지 않았어요")
@@ -190,38 +188,26 @@ class ModeBSender(
                 frameStart += frameSamples
                 if (capturesMic) micTap?.invoke(toMono(frame, frameBytes, channels), tsUs)
                 if (muted) java.util.Arrays.fill(frame, 0.toByte())
-                if (tcpOut != null) {
-                    val len = Protocol.buildPacket(
-                        packet, frame, frameBytes, seq, Protocol.SAMPLE_RATE, channels, flags, tsUs
-                    )
-                    tcpOut.write(packet, 0, len)
-                } else {
-                    // 스테레오 페어: 목적지별로 양쪽/왼쪽/오른쪽 변형을 만들어 송신
-                    var monoL: ByteArray? = null
-                    var monoR: ByteArray? = null
-                    for (d in targetsProvider()) {
-                        val wantMono = channels == 2 && d.channel in 1..2
-                        val payload: ByteArray
-                        val payloadCh: Int
-                        if (wantMono) {
-                            if (d.channel == 1) {
-                                if (monoL == null) monoL = extractChannel(frame, frameBytes, 0)
-                                payload = monoL
-                            } else {
-                                if (monoR == null) monoR = extractChannel(frame, frameBytes, 1)
-                                payload = monoR
-                            }
-                            payloadCh = 1
-                        } else {
-                            payload = frame
-                            payloadCh = channels
-                        }
-                        val len = Protocol.buildPacket(
-                            packet, payload, payload.size, seq, Protocol.SAMPLE_RATE, payloadCh, flags, tsUs
-                        )
-                        runCatching { udp?.send(DatagramPacket(packet, len, d.addr)) }
+                // 스테레오 페어: 목적지별로 양쪽/왼쪽/오른쪽 변형을 만들어 송신
+                var monoL: ByteArray? = null
+                var monoR: ByteArray? = null
+                fun packetFor(channel: Int): Int {
+                    val payload = when {
+                        channels != 2 -> frame
+                        channel == 1 -> monoL ?: extractChannel(frame, frameBytes, 0).also { monoL = it }
+                        channel == 2 -> monoR ?: extractChannel(frame, frameBytes, 1).also { monoR = it }
+                        else -> frame
                     }
+                    val payloadCh = if (payload === frame) channels else 1
+                    return Protocol.buildPacket(
+                        packet, payload, payload.size, seq, Protocol.SAMPLE_RATE, payloadCh, flags, tsUs
+                    )
                 }
+                for (d in targetsProvider()) {
+                    val len = packetFor(d.channel)
+                    runCatching { sock.send(DatagramPacket(packet, len, d.addr)) }
+                }
+                pipe.write(packet, packetFor(tcpChannel))
                 seq++
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastLevel > 100) {
@@ -243,8 +229,7 @@ class ModeBSender(
             runCatching { rec.stop() }
             rec.release()
             runCatching { udp?.close() }
-            runCatching { tcpOut?.close() }
-            runCatching { tcpSocket?.close() }
+            pipe.close()
             onLevel(0f)
         }
     }

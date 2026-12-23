@@ -1,4 +1,6 @@
 audiobridge/windows/bin/
 audiobridge/windows/obj/
 audiobridge/windows/out/
+audiobridge/sim/pairing/bin/
+audiobridge/sim/pairing/obj/
 dist/

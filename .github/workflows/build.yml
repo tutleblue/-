@@ -21,6 +21,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 윈도우 앱을 실제로 띄워 연결 허용 절차를 확인한다 (소리 장치가 없는 가상 PC라 소리는 확인하지 못한다)
+  windows-smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - run: dotnet build audiobridge/windows/AudioBridgeWin.csproj -c Release -o smoke-app
+      - name: 연결 허용 절차 (실제 앱 + 가짜 폰)
+        shell: pwsh
+        run: ./audiobridge/sim/windows/smoke.ps1 -Exe "$PWD/smoke-app/AudioBridgeWin.exe" -Out smoke-result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-smoke
+          path: smoke-result
+
+  room-sim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: 가상 방 시뮬레이션 (소리 맞추기, 소파에서 듣기)
+        run: bash audiobridge/sim/room/run.sh room-result
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: room-sim
+          path: room-result
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -35,11 +73,23 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: 가상 시뮬레이션 (프로토콜 sim.py + 동기 재생 + Wi-Fi Direct 가상 폰)
+      # 연결 판단 시험이 Kotlin 컴파일러를 내려받아 두면, 서로 무관한 나머지는 동시에 돌린다.
+      - name: 가상 시뮬레이션 (연결 판단 + 프로토콜 + PC 허용 + 동기 재생 + Wi-Fi Direct 가상 폰)
         run: |
-          python3 audiobridge/sim/sim.py
-          bash audiobridge/sim/sync/run.sh --quick
-          bash audiobridge/sim/p2p/run.sh
+          bash audiobridge/sim/logic/run.sh
+          declare -A pids
+          start() { local name="$1"; shift; "$@" > "$RUNNER_TEMP/sim-$name.log" 2>&1 & pids[$name]=$!; }
+          start protocol python3 audiobridge/sim/sim.py
+          start pairing dotnet run --project audiobridge/sim/pairing
+          start sync bash audiobridge/sim/sync/run.sh --quick
+          start p2p bash audiobridge/sim/p2p/run.sh
+          failed=0
+          for name in protocol pairing sync p2p; do
+            code=0; wait "${pids[$name]}" || code=$?
+            echo "===== $name (종료 코드 $code)"; cat "$RUNNER_TEMP/sim-$name.log"
+            [ "$code" = 0 ] || failed=1
+          done
+          exit $failed
 
       - name: Release keystore (optional, Play 스토어용 시크릿)
         env:
@@ -64,13 +114,13 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon assembleRelease bundleRelease \
             -PversionCode=${{ github.run_number }} \
-            -PversionName=2.10.${{ github.run_number }}
+            -PversionName=2.11.${{ github.run_number }}
 
       - name: Build Windows exe (win-x64, single file)
         working-directory: audiobridge/windows
         run: >
           dotnet publish -c Release -r win-x64 --self-contained true
-          -p:Version=2.10.${{ github.run_number }}
+          -p:Version=2.11.${{ github.run_number }}
           -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
           -o out
 
@@ -85,7 +135,7 @@ jobs:
           APK_SHA=$(sha256sum dist/AudioBridge/AudioBridge.apk | cut -d ' ' -f1)
           WIN_SHA=$(sha256sum dist/AudioBridgeWin.exe | cut -d ' ' -f1)
           cat > dist/latest.json <<EOF
-          {"versionCode": ${{ github.run_number }}, "versionName": "2.10.${{ github.run_number }}", "apkUrl": "https://github.com/${{ github.repository }}/releases/download/v1.0.0-build/AudioBridge.apk", "apkSha256": "$APK_SHA", "windowsUrl": "https://github.com/${{ github.repository }}/releases/download/v1.0.0-build/AudioBridgeWin.exe", "windowsSha256": "$WIN_SHA"}
+          {"versionCode": ${{ github.run_number }}, "versionName": "2.11.${{ github.run_number }}", "apkUrl": "https://github.com/${{ github.repository }}/releases/download/v1.0.0-build/AudioBridge.apk", "apkSha256": "$APK_SHA", "windowsUrl": "https://github.com/${{ github.repository }}/releases/download/v1.0.0-build/AudioBridgeWin.exe", "windowsSha256": "$WIN_SHA"}
           EOF
           cd dist && zip -r AudioBridge-dist.zip AudioBridge
 
@@ -111,7 +161,7 @@ jobs:
         with:
           tag_name: v1.0.0-build
           target_commitish: ${{ github.sha }}
-          name: "AudioBridge v2.10 (자동 빌드)"
+          name: "AudioBridge v2.11 (자동 빌드)"
           prerelease: true
           overwrite_files: true
           body: |

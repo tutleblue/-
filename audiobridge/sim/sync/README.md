@@ -14,12 +14,16 @@ bash audiobridge/sim/sync/run.sh --diag     # 기기별 시계 오차·소리 �
 | 파일 | 역할 |
 |---|---|
 | `net/ClockSync.kt` | 소스 시계 → 수신 시계 오프셋·속도 차 추정 |
+| `audio/PlaybackClock.kt` | 재생 시각을 한 시계로 변환, 시계 동기를 기다리는 무음 구간 |
 | `audio/PlayoutScheduler.kt` | 샘플 단위 재생 판단 (무음/건너뛰기/1~2샘플 빼기·반복) |
 | `audio/CaptureTimeline.kt` | 송신 타임스탬프 = 첫 샘플이 녹음된 시각 |
 | `audio/DelayAdvisor.kt` | 자동 공통 지연 (스피커의 필요 지연 추정 + 소스의 결정) |
 | `audio/SyncChirp.kt` | 스피커 소리 맞추기 시험음·검출·보정 계산 |
 | `audio/JitterBuffer.kt`, `net/Protocol.kt` | 수신 버퍼, 패킷 규약 |
 | `baseline/ClockSyncV28.kt` | 비교용 v2.8 원본 시계 동기 |
+| `baseline/ClockSyncV210.kt` | 비교용 v2.10.25 원본 시계 동기 (난수 20개 비교 `--compare=good\|home\|busy`, run.sh가 함께 돌린다) |
+
+`--compare=switch`는 공통 지연이 바뀌는 동안 스피커끼리 어긋나는 시간을 옛 방식, 하나만 고친 방식 둘, 지금 방식으로 비교한다.
 
 기존 재생 판단(ModeAPlayer의 5ms 프레임 판단)은 `SyncSim.kt`의 `legacyStep`에 그대로 옮겨 비교한다.
 Windows(C#)는 같은 알고리즘을 옮긴 것이다(`windows/PlayoutScheduler.cs`·`ClockSync.cs`·`CaptureTimeline.cs`) —

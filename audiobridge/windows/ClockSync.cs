@@ -8,7 +8,7 @@ namespace AudioBridge.Win;
 /// </summary>
 public sealed class ClockSync
 {
-    public const int FastTickMs = 250;
+    public const int FastTickMs = 60;
     public const int TickMs = 250;
     private const int LockSamples = 8;
     private const int MaxSamples = 360;
@@ -64,7 +64,7 @@ public sealed class ClockSync
 
     private Model Fit(double previousSlope)
     {
-        var best = _samples.OrderBy(s => s.RttUs).Take(Math.Max(MinFitSamples, _samples.Count / 4)).ToList();
+        var best = _samples.OrderBy(s => s.RttUs).Take(Math.Max(1, _samples.Count / 4)).ToList();
         double n = best.Count;
         double meanT = best.Sum(s => (double)s.LocalUs) / n;
         double meanO = best.Sum(s => s.OffsetUs) / n;

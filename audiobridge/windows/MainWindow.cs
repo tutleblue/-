@@ -31,6 +31,10 @@ public sealed class MainWindow : Window
     private readonly TextBlock _updateStatus;
     private readonly TextBlock _deviceLine;
     private readonly TextBox _nameBox;
+    private readonly Border _approvalCard;
+    private readonly TextBlock _approvalText;
+    private readonly Button _forgetButton;
+    private TaskCompletionSource<bool>? _approval;
     private UpdateInfo? _availableUpdate;
 
     public MainWindow(int ctlPort, int modeAPort, int modeBPort)
@@ -109,6 +113,39 @@ public sealed class MainWindow : Window
         updateRow.Children.Add(_updateButton);
         _updateBanner.Child = updateRow;
         content.Children.Add(_updateBanner);
+
+        // 처음 보는 기기가 연결하려 할 때만 보이는 허용 카드
+        _approvalCard = Card(FrozenBrush("#FFF1DC"), 20, new Thickness(18, 15, 18, 15));
+        _approvalCard.Margin = new Thickness(0, 18, 0, 0);
+        _approvalCard.Visibility = Visibility.Collapsed;
+        var approvalStack = new StackPanel();
+        _approvalText = new TextBlock
+        {
+            Foreground = FrozenBrush("#4A2B00"),
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        approvalStack.Children.Add(_approvalText);
+        approvalStack.Children.Add(new TextBlock
+        {
+            Text = "허용하면 이 PC의 소리를 듣거나 이 PC로 소리를 낼 수 있어요. 내 기기일 때만 허용하세요.",
+            Foreground = FrozenBrush("#4A2B00"),
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 12),
+        });
+        var approvalButtons = new StackPanel { Orientation = Orientation.Horizontal };
+        var allowButton = RoundedButton("허용", Primary, Brushes.White);
+        allowButton.Click += (_, _) => _approval?.TrySetResult(true);
+        var denyButton = RoundedButton("거절", Surface, OnPrimaryContainer);
+        denyButton.Margin = new Thickness(8, 0, 0, 0);
+        denyButton.Click += (_, _) => _approval?.TrySetResult(false);
+        approvalButtons.Children.Add(allowButton);
+        approvalButtons.Children.Add(denyButton);
+        approvalStack.Children.Add(approvalButtons);
+        _approvalCard.Child = approvalStack;
+        content.Children.Add(_approvalCard);
 
         var hero = Card(PrimaryContainer, 28, new Thickness(22));
         hero.Margin = new Thickness(0, 18, 0, 0);
@@ -229,6 +266,19 @@ public sealed class MainWindow : Window
         footer.Children.Add(checkButton);
         content.Children.Add(footer);
 
+        _forgetButton = RoundedButton("허용한 기기 모두 지우기", BackgroundBrush, Muted);
+        _forgetButton.HorizontalAlignment = HorizontalAlignment.Left;
+        _forgetButton.Padding = new Thickness(0, 6, 8, 6);
+        _forgetButton.Margin = new Thickness(2, 8, 0, 0);
+        _forgetButton.Click += (_, _) =>
+        {
+            Config.Pairing.Clear();
+            RefreshForgetButton();
+            _updateStatus.Text = "다음 연결부터 다시 물어볼게요";
+        };
+        content.Children.Add(_forgetButton);
+        RefreshForgetButton();
+
         Content = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -242,8 +292,51 @@ public sealed class MainWindow : Window
         {
             var discovery = new DiscoveryResponder(ctlPort);
             discovery.Start();
-            new ControlServer(ctlPort, modeAPort, modeBPort).Run();
+            new ControlServer(ctlPort, modeAPort, modeBPort, Config.Pairing, AskApprovalAsync).Run();
         });
+    }
+
+    private void RefreshForgetButton() =>
+        _forgetButton.Visibility = Config.Pairing.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>
+    /// 허용 카드를 보이고 답을 기다린다. 창을 앞으로 꺼내지 않고 작업 표시줄 색으로만 알린다.
+    /// 60초 안에 답이 없거나 이미 다른 기기를 묻는 중이면 거절로 본다.
+    /// </summary>
+    private async Task<bool> AskApprovalAsync(string name, string address, CancellationToken cancelled)
+    {
+        var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool shown = await Dispatcher.InvokeAsync(() =>
+        {
+            if (_approval != null) return false;
+            _approval = answer;
+            _approvalText.Text = $"'{name}' ({address})에서 연결하려고 해요";
+            _approvalCard.Visibility = Visibility.Visible;
+            TaskbarItemInfo = new System.Windows.Shell.TaskbarItemInfo
+            {
+                ProgressState = System.Windows.Shell.TaskbarItemProgressState.Paused,
+                ProgressValue = 1,
+            };
+            return true;
+        });
+        if (!shown) return false;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            using var registration = timeout.Token.Register(() => answer.TrySetResult(false));
+            return await answer.Task;
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                _approval = null;
+                _approvalCard.Visibility = Visibility.Collapsed;
+                TaskbarItemInfo = null;
+                RefreshForgetButton();
+            });
+        }
     }
 
     protected override void OnClosed(EventArgs e)

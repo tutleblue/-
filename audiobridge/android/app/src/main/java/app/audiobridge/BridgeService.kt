@@ -30,8 +30,6 @@ class BridgeService : Service() {
         const val EXTRA_RESULT_DATA = "resultData"
     }
 
-    private var types = 0
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -46,11 +44,11 @@ class BridgeService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_MIC -> {
-                promote(baseType() or micType())
+                promote(activeTypes() or micType())
                 BridgeEngine.onServiceMicReady()
             }
             ACTION_PROJECTION -> {
-                promote(baseType() or projectionType())
+                promote(activeTypes() or projectionType())
                 val code = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -71,13 +69,17 @@ class BridgeService : Service() {
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
-            else -> promote(baseType())
+            else -> promote(activeTypes())
         }
         return START_NOT_STICKY
     }
 
-    private fun promote(newTypes: Int) {
-        types = types or newTypes
+    /** 지금 실제로 쓰는 종류만. 끝난 화면 공유 종류를 계속 달고 있으면 Android 14부터 갱신할 때 거부될 수 있다. */
+    private fun activeTypes(): Int = baseType() or
+        (if (BridgeEngine.capturesMic()) micType() else 0) or
+        (if (BridgeEngine.capturesProjection()) projectionType() else 0)
+
+    private fun promote(types: Int) {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIF_ID, notification, types)
@@ -108,7 +110,7 @@ class BridgeService : Service() {
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_bridge)
             .setContentTitle(getString(R.string.notif_title))
-            .setContentText(if (peer != null) "PC: $peer" else "")
+            .setContentText(if (peer != null) getString(R.string.notif_peer, peer) else "")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .addAction(

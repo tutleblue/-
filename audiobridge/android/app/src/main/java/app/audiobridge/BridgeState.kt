@@ -17,6 +17,8 @@ data class SpeakerInfo(
     val name: String,
     val kind: String,
     val active: Boolean,
+    /** 지금 연결돼 있다 (false면 다시 연결하는 중) */
+    val up: Boolean = true,
     val channel: Int = 0,
     val gain: Int = 100,
 )
@@ -25,6 +27,8 @@ data class SpeakerInfo(
 object BridgeState {
     // 연결
     val conn = MutableStateFlow(ConnState.DISCONNECTED)
+    /** 연결 중 화면에 보일 안내 (PC의 허용을 기다리는 중 등) */
+    val connectNote = MutableStateFlow<String?>(null)
     val peerName = MutableStateFlow<String?>(null)
     val peerHost = MutableStateFlow<String?>(null)
     /** 연결된 상대 종류: "pc" 또는 "phone" */
@@ -62,6 +66,10 @@ object BridgeState {
     val extraDelayMs = MutableStateFlow(0)
     /** 스피커 소리 맞추기(음향 보정)로 정해진 이 기기의 추가 지연 (µs) — 스피커 내부 처리 지연 차이를 메운다 */
     val calibrationUs = MutableStateFlow(0L)
+    /** 소리가 나오는 장치 이름 — 보정값은 장치마다 따로 기억한다 */
+    val outputLabel = MutableStateFlow<String?>(null)
+    /** 소리가 흐르는 동안 화면을 켜 둔다 (꺼지면 Wi-Fi 절전과 화면 공유 중단이 생긴다) */
+    val keepScreenOn = MutableStateFlow(true)
     /** 스피커 소리 맞추기 진행 중 */
     val calibrationRunning = MutableStateFlow(false)
 
