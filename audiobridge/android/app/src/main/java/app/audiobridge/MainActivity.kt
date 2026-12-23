@@ -875,7 +875,8 @@ private fun ConnectedCard(
                             }
                         }
                         Text(
-                            "스피커들을 이 폰 옆에 같은 거리로 모아 두고 볼륨을 올린 뒤 누르세요",
+                            "스피커들을 이 폰 옆에 같은 거리로 모아 두고 볼륨을 올린 뒤 누르세요. " +
+                                "한 자리에서만 듣는다면 스피커는 제자리에 두고, 이 폰을 그 자리에 놓고 눌러도 돼요.",
                             style = MaterialTheme.typography.bodySmall,
                             color = cs.onSurfaceVariant,
                         )

@@ -1200,7 +1200,7 @@ object BridgeEngine {
     }
 
     // ---------- 스피커 소리 맞추기 (음향 보정) ----------
-    // 스피커들을 이 폰 옆에 모아 두면, 스피커마다 다른 소스 시각에 시험음을 실제 재생 경로로 내게 하고
+    // 스피커들을 이 폰 옆에 모아 두거나 이 폰을 듣는 자리에 두면, 스피커마다 다른 소스 시각에 시험음을 실제 재생 경로로 내게 하고
     // 이 폰 마이크로 녹음해 도착 시각의 차이(스피커 내부 처리 지연 포함)를 잰 뒤, 빠른 스피커를 늦춘다.
 
     fun requestSpeakerSync() {
@@ -1262,7 +1262,7 @@ object BridgeEngine {
         main.postDelayed({ finishSpeakerSync(run) }, waitMs)
         main.removeCallbacks(syncTimeout)
         main.postDelayed(syncTimeout, waitMs + 2 * Protocol.MAX_EXTRA_DELAY_MS + 15_000)
-        BridgeState.notify("스피커들을 이 폰 옆에 같은 거리로 모아 두고 조용히 해 주세요 — 시험음이 차례로 나요")
+        BridgeState.notify("시험음이 차례로 나요 — 끝날 때까지 조용히 하고, 폰과 스피커를 움직이지 마세요")
     }
 
     /** 스피커의 응답: {"type":"sync","action":"ack","id":..,"calUs":..,"extraUs":..} (리더 스레드) */
