@@ -46,6 +46,7 @@ fun main() {
     pairing()
     calibration()
     hearing()
+    reference()
     delays()
     delaySwitch()
     tcpPipe()
@@ -218,6 +219,23 @@ private fun hearing() {
     check("한 번 엉뚱하게 들려도 나머지 둘을 따른다", late(1.0, 90.0, 1.2).let { it != null && it in 200_900.0..201_300.0 })
     check("세 번이 제각각이면 못 들은 것이다", late(-80.0, 10.0, 90.0) == null)
     check("한 번만 들리면 못 들은 것이다", late(null, 1.0, null) == null)
+}
+
+/** 논문용 파이썬 구현이 앱과 같은 답을 내는지 맞춰 보는 값. 난수 대신 선형 합동식을 써서 어느 언어에서든 같은 녹음이 나온다 */
+private fun reference() {
+    val fs = 48_000
+    val template = SyncChirp.template(fs)
+    var x = 20_261_223L
+    fun uniform(): Double { x = (x * 1_103_515_245L + 12_345L) and 0x7fffffffL; return x / 2_147_483_648.0 }
+    val found = List(40) {
+        val at = 3_000 + uniform() * 15_000
+        val direct = 0.002 + uniform() * 0.1; val echo = uniform() * 0.4; val gap = uniform() * 1_300; val noise = uniform() * uniform() * 0.3
+        val rec = FloatArray(26_400) { i ->
+            (direct * SyncChirp.value((i - at) * 1e6 / fs) + echo * SyncChirp.value((i - at - gap) * 1e6 / fs) + (uniform() * 2 - 1) * noise).toFloat()
+        }
+        SyncChirp.find(rec, template, 0, rec.size)
+    }
+    println("@@find " + found.joinToString(",") { if (it == null) "null" else "%.4f".format(java.util.Locale.ROOT, it) })
 }
 
 private fun delays() {
